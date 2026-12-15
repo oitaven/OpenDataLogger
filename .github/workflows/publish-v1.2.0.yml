@@ -1,0 +1,31 @@
+name: Publicar OpenDataLogger v1.2.0
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Dispara só no commit final explicitamente marcado: nunca publica em pushes posteriores.
+    if: >-
+      github.event.head_commit.message == 'docs: restore screenshots and organise v1.2.0 [publish-release-v1.2.0]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Publicar a Release e criar a etiqueta v1.2.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v1.2.0 >/dev/null 2>&1; then
+            echo 'Release v1.2.0 já existe; sem alterações.'
+          else
+            gh release create v1.2.0 \
+              --target "$GITHUB_SHA" \
+              --title 'OpenDataLogger v1.2.0' \
+              --notes-file RELEASE_NOTES_1.2.0_PT.md \
+              --latest
+          fi

@@ -10,4 +10,4 @@
 4. **Extensibilidade:** perfis de aquisição, expansão de entradas/ADC, RTC opcional e outras placas.
 5. **Robustez e segurança:** testes prolongados com outras versões do core, autenticação abrangente, eventual modo seguro de provisionamento.
 
-O documento [README_PRE_1_2_0.md](README_PRE_1_2_0.md) e os CHANGELOG antigos contêm o histórico de experimentação.
+O documento [README_PRE_1_2_0.md](docs/history/notes/README_PRE_1_2_0.md) e o [arquivo de changelogs](docs/history/changelogs/) contêm o histórico de experimentação.

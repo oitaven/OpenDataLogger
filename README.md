@@ -1,60 +1,85 @@
-# OpenDataLogger — Arduino UNO R4 WiFi
+# OpenDataLogger · Arduino UNO R4 WiFi
 
-**Version 1.2.0 (15 December 2026)** · MIT License  
-**Ricardo Oitavén / CT1EBQ — with Eyla (ChatGPT, OpenAI)** · [Authorship and credits](AUTHORS.md)
+**Version 1.2.0** · Open source · [MIT License](LICENSE)  
+**Ricardo Oitavén (CT1EBQ)** with **Eyla (ChatGPT, OpenAI)** · [Credits](AUTHORS.md)  
+**English** · [Português](README.pt.md) · [Installation](INSTALL_PT.md) · [Electrical safety](HARDWARE_SAFETY_EN.md)
 
-OpenDataLogger is a local-network data acquisition, logging and analysis project for the **Arduino UNO R4 WiFi**. It supports six analogue inputs (A0–A5), two interrupt-driven digital inputs (D2/D3), a built-in Web interface and optional CSV logging to a microSD card. The application is generic; channel labels, signal types, scales and digital processing are configurable.
+> A versatile data logger with a local Web interface: **six analogue inputs (A0–A5)**, **two interrupt-driven digital inputs (D2/D3)**, session recording on **microSD**, timestamps, analysis and live visualisation.
 
-This is the **1.2.0 public source release**, based on real UNO R4 WiFi hardware trials. The final change from rc3 is confined to the Web notification (dismiss button, 10-second automatic close, and a compact pending-changes reminder), release identification and documentation. The firmware acquisition, interrupts, FIFO, Wi-Fi, NTP, SD and digital modes are unchanged from the tested rc3. The final rebuilt release has passed source-level regression tests; compile/flash it with Arduino IDE as usual.
+![OpenDataLogger live acquisition and monitoring interface](docs/images/live-acquisition.jpg)
 
-## Hardware safety — mandatory input protection
+*Live monitoring in the browser. The screenshots illustrate working development builds; some controls and labels have evolved in v1.2.0.*
 
-**Users must design and validate suitable external input-conditioning and galvanic isolation hardware.** On the Arduino UNO R4 WiFi, **analogue A0–A5 and digital D2/D3 are 0–5 V inputs relative to GND**; never apply negative voltages, voltages above 5 V, or mains voltage directly. The RA4M1 GPIO current rating is **8 mA per pin** when used to drive a load; this does not mean inputs can absorb 8 mA. The ESP32-S3 header pins operate at **3.3 V**, not 5 V. The board's 6–24 V VIN input is for power, not sensing.
+## What can it do?
 
-**Mains / hazardous circuits require properly rated galvanically isolated interfaces** and safe electrical installation. See [Electrical safety (English)](HARDWARE_SAFETY_EN.md) and [Segurança eléctrica (Português)](HARDWARE_SAFETY_PT.md). [Arduino UNO R4 WiFi official datasheet](https://docs.arduino.cc/resources/datasheets/ABX00087-datasheet.pdf).
+| | |
+|---|---|
+| **Acquisition** | Hardware-timer sampling, interrupt-driven digital edges, configurable analogue channels and NTC conversion. |
+| **Digital modes** | All edges with timestamps; debounced digital state; periodic pulse presence. |
+| **Recording** | Time-stamped microSD CSV sessions, browser exports and replays. |
+| **Visualisation** | Shared time axis, independent channel lanes, cursors, scales, optional analogue graph smoothing. |
+| **Tools** | Configurable channels, triggers, alarms, calculated channels, diagnostics and LED matrix. |
+| **Connectivity** | Local Wi-Fi Web interface, NTP time synchronisation, fallback access point. |
+
+### Signals on a common timeline
+
+![Independent analogue and digital traces synchronised on a common timeline](docs/images/synchronised-traces.jpg)
+
+*Analogue and digital traces share a time reference. Input names are configurable — the project is not dedicated to a single experiment.*
+
+### Configure, analyse and explore
+
+| Channel configuration | Analysis and alarms |
+|:--:|:--:|
+| ![Channel settings](docs/images/channel-settings.jpg) | ![Analysis and alarms](docs/images/analysis-and-alarms.jpg) |
+
+### Recording, sessions and playback
+
+| Session management | Recorded session replay |
+|:--:|:--:|
+| ![Browser sessions](docs/images/browser-sessions.jpg) | ![Replay of analogue and digital traces](docs/images/session-replay.jpg) |
+
+### Hardware, LED matrix and diagnostics
+
+| Arduino UNO R4 WiFi | Integrated LED matrix |
+|:--:|:--:|
+| ![Arduino UNO R4 WiFi hardware](docs/images/uno-r4-wifi-hardware.jpg) | ![LED matrix displaying a waveform](docs/images/led-matrix-waveform.jpg) |
+
+![System diagnostics and Wi-Fi configuration](docs/images/system-and-wifi.jpg)
+
+*System, timing and network diagnostics. The images are from historical development builds and may differ in detail from the current interface.*
 
 ## Quick start
 
-1. Install **Arduino UNO R4 Boards**, select **Arduino UNO R4 WiFi** in Arduino IDE 2 (the GitHub workflow targets Arduino Renesas UNO core **1.6.0**).
-2. Copy `arduino_secrets.h.example` to `arduino_secrets.h`, set both Wi-Fi SSIDs/passwords and strong private AP/admin credentials. **Never publish `arduino_secrets.h`.**
-3. Open `OpenDataLogger.ino`, run **Verify** then **Upload**; open Serial Monitor at **115200 baud**.
-4. Open the IP announced in Serial Monitor. If the device starts its fallback AP, join the configured AP and use the IP printed there.
-5. Choose **DEMO** to explore without connecting sensors; choose **AQUISIÇÃO REAL** for physical inputs. If a valid microSD card is available, recording starts automatically by default; stop it in **Sessões** before editing channel settings.
+1. Install **Arduino IDE 2** and **Arduino UNO R4 Boards**. Select **Arduino UNO R4 WiFi**.
+2. Clone this repository or download the source ZIP. Keep the `.ino` and `.h` files together in a folder named `OpenDataLogger`.
+3. Copy `arduino_secrets.h.example` to **`arduino_secrets.h`** and fill in your private Wi-Fi and administration credentials. The real secrets file is excluded from Git.
+4. Open `OpenDataLogger.ino`, then select **Verify → Upload**. Read the local IP address in Serial Monitor (**115200 baud**).
+5. Open that IP address in your browser. Try **DEMO** without sensors, or select real acquisition after building safe input interfaces. With a valid microSD, recording starts automatically by default; stop recording before editing channel settings.
 
-Full instructions: [INSTALL_PT.md](INSTALL_PT.md). Signals and filters: [MODOS_E_FILTROS_PT.md](MODOS_E_FILTROS_PT.md). Limitations and security: [LIMITACOES_PT.md](LIMITACOES_PT.md). Change log: [RELEASE_NOTES_1.2.0_RC3_PT.md](RELEASE_NOTES_1.2.0_RC3_PT.md).
+Full instructions: [INSTALL_PT.md](INSTALL_PT.md) · [Digital modes and filters](MODOS_E_FILTROS_PT.md) · [Known limitations](LIMITACOES_PT.md).
 
-## Features
+## ⚠️ Electrical safety: external input hardware is mandatory
 
-| Area | Capability |
-|---|---|
-| Analogue input | Six ADC channels, 100 ms–10 s nominal sample intervals, voltage/NTC/configurable scaling |
-| Digital input | D2 and D3 interrupts; three selectable modes: all edges, stable state, periodic-pulse presence |
-| Ring buffer | Acquisition queue with 128 slots (127 usable); 3072-byte recent Web history; separate digital-event ring |
-| Logging | Optional SPI microSD, CSV files with timestamps, sample/event records and session metadata |
-| Time | UDP NTP, browser time fallback; monotonic times for data recorded before absolute time is available |
-| Web | Live chart, session browser, history navigation, exports/imports, triggers, alarms and LED matrix |
-| Display filters | Optional analogue *graph-only* smoothing (off/1/3/10 s) and minimum Y-axis span |
+**You must design and validate all signal-conditioning, protection and, where required, galvanic isolation hardware. OpenDataLogger software does not provide electrical protection.**
 
-**Digital-mode semantics:** physical edge counters still run in every mode; the CSV in processed modes does **not** necessarily contain every physical edge. Select *Registo integral de flancos* when individual edges and timings matter. See the filters document.
+- **Analogue A0–A5**: use signals **between 0 and 5 V DC**, relative to board GND.
+- **Digital D2/D3**: use **0–5 V logic**, relative to board GND.
+- **GPIO when driving outputs**: **8 mA per pin** is the published output-current figure; this does *not* allow injecting 8 mA into an input.
+- **ESP32-S3-specific GPIO**: **3.3 V logic**; do not treat these as 5 V inputs.
+- **Never connect mains, negative voltages, 12/24 V industrial signals or other hazardous signals directly to the Arduino inputs.** Choose appropriate dividers, buffers, protective circuits, isolated sensors or optocouplers, taking fault conditions and ratings into account.
 
-## Channel editing while microSD is recording
+Read [Hardware safety and pin limits](HARDWARE_SAFETY_EN.md) / [Segurança eléctrica](HARDWARE_SAFETY_PT.md). [Official UNO R4 WiFi datasheet](https://docs.arduino.cc/resources/datasheets/ABX00087-datasheet.pdf).
 
-The firmware deliberately refuses configuration changes while a microSD file is open, to avoid mixing incompatible layouts in one CSV. The Web interface displays a warning with a **close button** that automatically disappears after **10 seconds**, while a compact pending-changes reminder remains, and lets you navigate away (including to **Sessões**) and **does not silently apply** pending channel edits. Return to **Canais** after stopping the recording, then apply the edits. Do not refresh the browser with unsaved edits, as the in-page draft is not persistent.
+## Release and development
 
-## Quality and limits
+- **Current version:** [v1.2.0](https://github.com/oitaven/OpenDataLogger/releases/tag/v1.2.0) · [Release notes](RELEASE_NOTES_1.2.0_PT.md)
+- **Continuous build:** [Arduino UNO R4 WiFi workflow](.github/workflows/compile-uno-r4.yml)
+- **Licence and authorship:** [MIT](LICENSE) · [Ricardo Oitavén and Eyla](AUTHORS.md)
+- **Security:** [SECURITY.md](SECURITY.md) · local trusted networks only; HTTP is not encrypted.
+- **Future interface improvements:** [ROADMAP.md](ROADMAP.md)
+- **Historical technical records:** [Documentation archive](docs/README.md) (legacy changelogs, test plans and earlier experimental notes).
 
-The project is a data logger and experiment platform, **not certified laboratory, safety or industrial instrumentation**. It has been exercised on an UNO R4 WiFi for analogue acquisition, digital inputs and SD/Wi-Fi recording. Some HTTP calls can block for seconds; CSV downloads may operate at approximately **6–8 KB/s** depending on the network and firmware. The MCU cannot guarantee lossless capture under every combination of high event rate, long Wi-Fi call and SD I/O. Inspect `queueDropsRuntime`, `missedSlots`, and SD diagnostic counters when losslessness is required.
+**Known trade-offs:** WiFiS3 file downloads can be around 6–8 KB/s; occasional Web pauses are possible. The Arduino is not certified metrological, industrial or safety instrumentation. Processed digital modes may omit individual edges from CSV; use **all-edge recording** when timing of every transition matters.
 
-**Electrical safety:** never connect mains directly to Arduino pins. Use correctly rated, isolated interfaces for hazardous voltages. The Arduino logic I/O and microSD interfaces have specific voltage limitations; use an appropriately level-shifted SD module.
-
-**Security:** plain HTTP is used. Keep the device on a trusted local network; do not expose its Web server to the Internet. Device-configuration endpoints are not generally authenticated and EEPROM-stored credentials are not encrypted. See [LIMITACOES_PT.md](LIMITACOES_PT.md).
-
-## Building and contributing
-
-- HTML/CSS/JS source: `WebPage.html`; regenerate gzip header with `python3 tools/build_webpage.py` after edits.
-- Browser tests: `node tests/test_120_channel_warning.js`, `node tests/test_rc3_channel_navigation.js` and other `tests/*.js` scripts.
-- Firmware tests in `tests/*.py`; many use a local C++ compiler and simulator mocks.
-- GitHub Actions workflow: `.github/workflows/compile-uno-r4.yml` (firmware build on the Arduino Renesas toolchain).
-- License: [LICENSE](LICENSE). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
-
-Earlier experimental changelogs and technical notes are retained in this archive for history. The older `README_PRE_1_2_0.md` describes prior releases and is **not the reference for 1.2.0**. Future work (including a visual redesign and advanced timeline interaction) is tracked in [ROADMAP.md](ROADMAP.md).
+**Project initiated and maintained by Ricardo Oitavén (CT1EBQ), with AI-assisted software development, diagnosis and documentation by Eyla (ChatGPT/OpenAI).**

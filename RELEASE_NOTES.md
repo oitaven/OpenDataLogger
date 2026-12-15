@@ -7,3 +7,7 @@ Base técnica: **v1.0.2**; preparação GitHub não altera o algoritmo de aquisi
 - Adicionados MIT, SECURITY, CONTRIBUTING, plano de ensaios e GitHub Actions.
 - A compilação real do núcleo Renesas e o armazenamento microSD exigem validação adicional.
 - O nome 1.0.2 indica o conjunto de funcionalidades, não uma certificação de exactidão metrológica.
+
+## v1.0.3 — capacidade e crédito
+
+Ver `CHANGELOG_1.0.3.md`. Crédito: Made by Ricardo Oitavén & Eyla IA.

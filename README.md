@@ -1,104 +1,60 @@
-# OpenDataLogger
+# OpenDataLogger — Arduino UNO R4 WiFi
 
-**A configurable, open-source, browser-based data logger for Arduino UNO R4 WiFi.**
+**Version 1.2.0 (15 December 2026)** · MIT License  
+**Ricardo Oitavén / CT1EBQ — with Eyla (ChatGPT, OpenAI)** · [Authorship and credits](AUTHORS.md)
 
-**Made by Ricardo Oitavén & Eyla IA** · MIT License · Experimental v1.0.3
+OpenDataLogger is a local-network data acquisition, logging and analysis project for the **Arduino UNO R4 WiFi**. It supports six analogue inputs (A0–A5), two interrupt-driven digital inputs (D2/D3), a built-in Web interface and optional CSV logging to a microSD card. The application is generic; channel labels, signal types, scales and digital processing are configurable.
 
-**English (default)** · [Português](README.pt.md) · [Source code](OpenDataLogger.ino) · [Security](SECURITY.md)
+This is the **1.2.0 public source release**, based on real UNO R4 WiFi hardware trials. The final change from rc3 is confined to the Web notification (dismiss button, 10-second automatic close, and a compact pending-changes reminder), release identification and documentation. The firmware acquisition, interrupts, FIFO, Wi-Fi, NTP, SD and digital modes are unchanged from the tested rc3. The final rebuilt release has passed source-level regression tests; compile/flash it with Arduino IDE as usual.
 
-OpenDataLogger acquires analogue signals and digital transitions on a shared timeline, presents them in a local Web interface, and supports live inspection, capture, session recording, playback and analysis. Channel names and uses are configurable: this is a **general-purpose instrument**, not a device dedicated to one application.
+## Hardware safety — mandatory input protection
 
-> **Project status:** Experimental. The Web interface and parts of the firmware have been exercised, but not every configuration has been validated on physical hardware. **Not a certified measurement or safety device.** Never connect mains voltage directly to the Arduino; use appropriately rated, isolated interfaces.
+**Users must design and validate suitable external input-conditioning and galvanic isolation hardware.** On the Arduino UNO R4 WiFi, **analogue A0–A5 and digital D2/D3 are 0–5 V inputs relative to GND**; never apply negative voltages, voltages above 5 V, or mains voltage directly. The RA4M1 GPIO current rating is **8 mA per pin** when used to drive a load; this does not mean inputs can absorb 8 mA. The ESP32-S3 header pins operate at **3.3 V**, not 5 V. The board's 6–24 V VIN input is for power, not sensing.
 
-![OpenDataLogger live acquisition interface, demo signals and configuration controls](docs/images/live-acquisition.jpg)
+**Mains / hazardous circuits require properly rated galvanically isolated interfaces** and safe electrical installation. See [Electrical safety (English)](HARDWARE_SAFETY_EN.md) and [Segurança eléctrica (Português)](HARDWARE_SAFETY_PT.md). [Arduino UNO R4 WiFi official datasheet](https://docs.arduino.cc/resources/datasheets/ABX00087-datasheet.pdf).
 
-*Figure 1 — Live monitoring, with a common acquisition interval, trigger settings and configurable display modes. Screenshot from an experimental build; labels and layout may evolve.*
+## Quick start
+
+1. Install **Arduino UNO R4 Boards**, select **Arduino UNO R4 WiFi** in Arduino IDE 2 (the GitHub workflow targets Arduino Renesas UNO core **1.6.0**).
+2. Copy `arduino_secrets.h.example` to `arduino_secrets.h`, set both Wi-Fi SSIDs/passwords and strong private AP/admin credentials. **Never publish `arduino_secrets.h`.**
+3. Open `OpenDataLogger.ino`, run **Verify** then **Upload**; open Serial Monitor at **115200 baud**.
+4. Open the IP announced in Serial Monitor. If the device starts its fallback AP, join the configured AP and use the IP printed there.
+5. Choose **DEMO** to explore without connecting sensors; choose **AQUISIÇÃO REAL** for physical inputs. If a valid microSD card is available, recording starts automatically by default; stop it in **Sessões** before editing channel settings.
+
+Full instructions: [INSTALL_PT.md](INSTALL_PT.md). Signals and filters: [MODOS_E_FILTROS_PT.md](MODOS_E_FILTROS_PT.md). Limitations and security: [LIMITACOES_PT.md](LIMITACOES_PT.md). Change log: [RELEASE_NOTES_1.2.0_RC3_PT.md](RELEASE_NOTES_1.2.0_RC3_PT.md).
 
 ## Features
 
-- **Priority acquisition:** a hardware-timer-based sampling path and a ring-buffer queue designed to keep acquisition separate from Web serving.
-- **Analogue channels:** A0–A5, configurable input types, gain, offset, manual/automatic scaling and NTC conversion.
-- **Digital channels:** D2–D3 edge detection, timestamps, pulse tracking and digital history independent of the periodic analogue sampling interval.
-- **Multiple displays:** individual, responsive and vertically stacked charts, overlaid channels and a single chart with independent lanes sharing one time axis.
-- **LED matrix:** selectable channel, a compact 12×8 time plot and 1 / 3 / 10 / 30-second windows.
-- **Analysis:** cursors, calculated channels, configurable alarms, cycle statistics and NTC calibration.
-- **Web sessions:** accumulate a longer session while the page is open, export JSON/CSV, import recordings, replay and compare sessions.
-- **Local storage:** microSD support prepared with startup detection, but requires separate hardware validation.
-- **Local networking:** Wi-Fi setup through the Web interface and fallback access-point mode; administration should be restricted to trusted networks.
+| Area | Capability |
+|---|---|
+| Analogue input | Six ADC channels, 100 ms–10 s nominal sample intervals, voltage/NTC/configurable scaling |
+| Digital input | D2 and D3 interrupts; three selectable modes: all edges, stable state, periodic-pulse presence |
+| Ring buffer | Acquisition queue with 128 slots (127 usable); 3072-byte recent Web history; separate digital-event ring |
+| Logging | Optional SPI microSD, CSV files with timestamps, sample/event records and session metadata |
+| Time | UDP NTP, browser time fallback; monotonic times for data recorded before absolute time is available |
+| Web | Live chart, session browser, history navigation, exports/imports, triggers, alarms and LED matrix |
+| Display filters | Optional analogue *graph-only* smoothing (off/1/3/10 s) and minimum Y-axis span |
 
-## Hardware and LED matrix
+**Digital-mode semantics:** physical edge counters still run in every mode; the CSV in processed modes does **not** necessarily contain every physical edge. Select *Registo integral de flancos* when individual edges and timings matter. See the filters document.
 
-| Arduino UNO R4 WiFi | 12×8 LED time plot |
-|:--:|:--:|
-| <img src="docs/images/uno-r4-wifi-hardware.jpg" width="440" alt="Arduino UNO R4 WiFi board"/> | <img src="docs/images/led-matrix-waveform.jpg" width="440" alt="Close-up of the LED matrix tracing a signal"/> |
+## Channel editing while microSD is recording
 
-*Figure 2 — The hardware and its LED-matrix signal display. With only 12 horizontal positions, the matrix is a quick visual indicator, **not** a high-resolution oscilloscope. A window close to the signal period often gives the clearest result.*
+The firmware deliberately refuses configuration changes while a microSD file is open, to avoid mixing incompatible layouts in one CSV. The Web interface displays a warning with a **close button** that automatically disappears after **10 seconds**, while a compact pending-changes reminder remains, and lets you navigate away (including to **Sessões**) and **does not silently apply** pending channel edits. Return to **Canais** after stopping the recording, then apply the edits. Do not refresh the browser with unsaved edits, as the in-page draft is not persistent.
 
-## Live signal visualisation
+## Quality and limits
 
-All displayed channels use a shared time reference. The selected chart mode changes the presentation, not the underlying samples. Short digital pulses are reconstructed from recorded edges rather than relying solely on periodic analogue snapshots.
+The project is a data logger and experiment platform, **not certified laboratory, safety or industrial instrumentation**. It has been exercised on an UNO R4 WiFi for analogue acquisition, digital inputs and SD/Wi-Fi recording. Some HTTP calls can block for seconds; CSV downloads may operate at approximately **6–8 KB/s** depending on the network and firmware. The MCU cannot guarantee lossless capture under every combination of high event rate, long Wi-Fi call and SD I/O. Inspect `queueDropsRuntime`, `missedSlots`, and SD diagnostic counters when losslessness is required.
 
-![Single chart with independent lanes for analogue and digital channels](docs/images/synchronised-traces.jpg)
+**Electrical safety:** never connect mains directly to Arduino pins. Use correctly rated, isolated interfaces for hazardous voltages. The Arduino logic I/O and microSD interfaces have specific voltage limitations; use an appropriately level-shifted SD module.
 
-*Figure 3 — One chart, independent signal lanes and a common time axis. Channel names shown in the example are user-defined.*
+**Security:** plain HTTP is used. Keep the device on a trusted local network; do not expose its Web server to the Internet. Device-configuration endpoints are not generally authenticated and EEPROM-stored credentials are not encrypted. See [LIMITACOES_PT.md](LIMITACOES_PT.md).
 
-## Configure channels
+## Building and contributing
 
-Names, colours, input types, scaling and calibration parameters are adjustable in the **Channels** tab. Starting values can be defined in `ChannelDefaults.h`; saved EEPROM settings take precedence after a restart.
+- HTML/CSS/JS source: `WebPage.html`; regenerate gzip header with `python3 tools/build_webpage.py` after edits.
+- Browser tests: `node tests/test_120_channel_warning.js`, `node tests/test_rc3_channel_navigation.js` and other `tests/*.js` scripts.
+- Firmware tests in `tests/*.py`; many use a local C++ compiler and simulator mocks.
+- GitHub Actions workflow: `.github/workflows/compile-uno-r4.yml` (firmware build on the Arduino Renesas toolchain).
+- License: [LICENSE](LICENSE). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
 
-![Channel configuration and input scaling](docs/images/channel-settings.jpg)
-
-*Figure 4 — Configurable channels; no channel name implies a fixed application.*
-
-## Calculated channels, alarms and analysis
-
-Calculated channels inherit the time axis of their source channels. The **Analysis** tab includes configurable calculations, alarm conditions, event counts and calibration controls. Processing and visualisation do not modify raw samples.
-
-![Calculated channels and alarm configuration in the analysis tab](docs/images/analysis-and-alarms.jpg)
-
-*Figure 5 — Virtual channels and configurable alarm rules.*
-
-## Record, replay and compare sessions
-
-A Web session can accumulate samples and edges while the page remains open. Export it before closing or refreshing the page: the browser-side session is **not persistent storage**. JSON and CSV import/export help share experiments, and replay makes it possible to inspect an earlier acquisition again.
-
-![Browser-side session recording and comparison](docs/images/browser-sessions.jpg)
-
-*Figure 6 — Starting a session and comparing it with an imported recording.*
-
-![Imported session playback with analogue and digital traces](docs/images/session-replay.jpg)
-
-*Figure 7 — Session playback with multiple independent channels.*
-
-## System diagnostics and Wi-Fi
-
-The **System** tab reports networking, acquisition health, ring-buffer capacity and timing indicators. When changing the number of active channels or the acquisition interval, the reported maximum record count and estimated retention interval change accordingly.
-
-![System metrics and Web-based Wi-Fi configuration](docs/images/system-and-wifi.jpg)
-
-*Figure 8 — Diagnostics and Wi-Fi configuration. Example private IP addresses in the screenshot are not public service endpoints.*
-
-## Getting started
-
-1. Install **Arduino IDE 2** and the **Arduino UNO R4 Boards** package; select **Arduino UNO R4 WiFi**.
-2. Clone this repository, or use **Code → Download ZIP**. Ensure all `.ino` and `.h` files are in a folder called `OpenDataLogger`, with `OpenDataLogger.ino` at its root.
-3. Copy `arduino_secrets.h.example` to `arduino_secrets.h`. Supply private Wi-Fi/AP credentials and a strong `ODL_WEB_ADMIN_KEY` (at least 12 characters) if Web Wi-Fi configuration is required. The real secrets file is ignored by Git.
-4. Open `OpenDataLogger.ino` and choose **Verify** followed by **Upload**. Check the Serial Monitor (115200 baud) for the local address.
-5. Connect to the local Web interface. Select **DEMO** to explore the UI without sensors, or **REAL ACQUISITION** to read the physical pins.
-6. Use **Channels** to configure inputs, **Monitoring** to visualise, **Analysis** to evaluate and **Sessions** to export recorded experiments.
-
-> **Migration tip:** if you already have an `OpenDataLogger` folder, back it up and use a clean new folder rather than copying files over older versions. Keep your existing `arduino_secrets.h` separately; never commit it.
-
-## Data model and limits
-
-The firmware maintains a 4,096-byte rolling sample buffer; the number of records depends on the active physical channels. At four active channels, a record uses 12 bytes, giving approximately 341 records (about 34 seconds at 100 ms, or about 85 seconds at 250 ms). Digital edge history uses a separate finite buffer. Browser sessions extend the *visible* history while connected but cannot reconstruct samples lost during a long disconnection.
-
-The analogue acquisition period is common across active analogue channels; edge-triggered digital event capture operates independently. The microSD module is optional and has **not yet been fully validated** on the target hardware. Timing and pulse accuracy must be verified for each measurement application.
-
-## Security and contribution
-
-The embedded server is designed for trusted local networks; **HTTP traffic is not encrypted**. Avoid exposing the device to the public Internet. Do not connect high voltage directly to its pins. Review [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md) and the [test plan](TEST_PLAN_1.0.2.md) before deployment or contributions.
-
-Code comments and identifiers are intended to be **English-only**; documentation is maintained in **English (default) and Portuguese**. The screenshots were captured using a Portuguese-language interface and configurable demonstration profiles.
-
-**Made by Ricardo Oitavén & Eyla IA** · [MIT License](LICENSE)
+Earlier experimental changelogs and technical notes are retained in this archive for history. The older `README_PRE_1_2_0.md` describes prior releases and is **not the reference for 1.2.0**. Future work (including a visual redesign and advanced timeline interaction) is tracked in [ROADMAP.md](ROADMAP.md).

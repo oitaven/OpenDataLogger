@@ -1,0 +1,8 @@
+OpenDataLogger 1.2.0-rc2g TEST — FIX1
+
+Correção de compilação: acrescentada a declaração antecipada
+void digitalStateService(uint32_t now);
+em OpenDataLogger.ino, antes de serviceBackgroundDuringPage().
+A definição da função permanece em DigitalProcessing.h.
+Nenhuma outra alteração ao firmware. A identificação de versão continua rc2g.
+Compilação real Arduino IDE/UNO R4 WiFi ainda por confirmar.

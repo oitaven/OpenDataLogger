@@ -5,21 +5,38 @@
 #include <EEPROM.h>
 #include <math.h>
 #include <FspTimer.h>
+#include "DigitalTimestamp.h"
 
 // Suporte SD compilado por omissao: detecta a presença no arranque.
-// Sem cartão ou modulo, a aquisição continua em RAM e no Safari.
+// Sem cartão ou modulo, a aquisição continua em RAM e na Web.
 #define ODL_ENABLE_SD 1
 #define ODL_SD_CS_PIN 10
 // Inicia automaticamente nova sessão, apenas se detectar um cartão válido.
 #define ODL_SD_AUTOSTART 1
+// RC2a: no application-driven WiFi STA reconnection during this trial.
+// Restart the Arduino to reconnect manually after a genuine disconnection.
+// The coprocessor may still autonomously reconnect; outside sketch control.
+#ifndef ODL_WIFI_AUTO_RECOVERY
+#define ODL_WIFI_AUTO_RECOVERY 0
+#endif
 
-// OpenDataLogger v1.0.2 - aquisicao prioritaria, analise, alarmes, sessoes e rede Web
+// OpenDataLogger RC2i: boot FIFO protection, independent NTP retry, loss provenance.
+#define ODL_FIRMWARE_VERSION "1.2.0"
 // Hardware: Arduino UNO R4 WiFi
 // Web, 8 canais configuraveis, ring buffer,
 // EEPROM, simulacao, matriz LED e relogio.
 
 // As credenciais sao mantidas num ficheiro local excluido do Git.
 #include "arduino_secrets.h"
+// By default use real SNTP/UDP rather than relying on the coprocessor's
+// own clock being synchronised. Override ODL_NTP_SERVER in arduino_secrets.h.
+// To recover the legacy coprocessor method define ODL_NTP_USE_COPROCESSOR.
+#if !defined(ODL_NTP_SERVER) && !defined(ODL_NTP_USE_COPROCESSOR)
+#define ODL_NTP_SERVER "pool.ntp.org"
+#endif
+#ifdef ODL_NTP_SERVER
+#include <WiFiUdp.h>
+#endif
 
 // Configuracao compatível com ficheiros arduino_secrets.h de versões antigas.
 // Para autorizar a mudança de Wi-Fi, adicionar neste ficheiro:
@@ -30,7 +47,12 @@
 
 // ---------- HARDWARE ----------
 constexpr uint8_t CHANNELS = 8;
-constexpr uint16_t HISTORY_BYTES = 4096;
+// UNO R4 WiFi: 32 KiB SRAM. RC2i doubled the 20-byte capture FIFO,
+// causing the linker 8 KiB heap reservation to overlap the 1 KiB stack.
+// Free 1024 bytes in the less-critical in-memory Web history, keeping
+// the 128-frame IRQ FIFO and both 512B SD write / 1024B download buffers.
+// Full history remains available on the SD card.
+constexpr uint16_t HISTORY_BYTES = 3072;
 
 const uint8_t channelPins[CHANNELS] = {
   A0, A1, A2, A3, A4, A5, 2, 3
@@ -82,6 +104,9 @@ uint16_t capacity = 0;
 uint16_t used = 0;
 uint16_t head = 0;
 uint32_t historyGeneration = 1;  // Distingue reinicios logicos do ring buffer.
+// Instante da ultima composicao/calibracao: todos os canais recomeçam na
+// mesma época de visualizacao, sem reinicializar as IRQ D2/D3.
+uint32_t layoutEpochMs = 0;
 
 uint16_t latest[CHANNELS] = { 0 };
 uint32_t lastSampleMs = 0;
@@ -90,7 +115,10 @@ uint32_t lastSampleMs = 0;
 // IMPORTANTE: analogRead() na ISR e experimental no core Renesas 1.6.0;
 // validar na placa. ADC fica exclusivamente sob controlo da aquisicao.
 // Nao usar Serial, String, WiFi, EEPROM ou renderBitmap na ISR.
-constexpr uint8_t CAPTURE_QUEUE_SIZE = 64;
+// 128 frames = 127 usable slots (one slot distinguishes full/empty).
+// At 100 ms this buffers ~12.7 s while WiFi.begin() blocks at boot.
+constexpr uint8_t CAPTURE_QUEUE_SIZE = 128;
+static_assert(CAPTURE_QUEUE_SIZE <= 255, "FIFO indices are uint8_t");
 struct CaptureFrame {
   uint32_t timeMs;
   uint16_t values[CHANNELS];
@@ -99,6 +127,9 @@ CaptureFrame captureQueue[CAPTURE_QUEUE_SIZE];
 volatile uint8_t captureWrite = 0;
 volatile uint8_t captureRead = 0;
 volatile uint32_t captureOverflows = 0;
+// Snapshot at the end of setup, separating losses before HTTP is ready
+// from new losses during HTTP requests, SD recording and downloads.
+uint32_t bootQueueDrops = 0;
 volatile uint32_t captureTicks = 0;
 volatile uint32_t maxIrqIntervalErrorMs = 0;
 volatile uint32_t skippedIrqPeriods = 0;
@@ -110,6 +141,8 @@ FspTimer acquisitionTimer;
 
 uint16_t readChannel(uint8_t id, uint32_t now);
 void captureTimerCallback(timer_callback_args_t *args);
+void adaptiveReviewFrame(const CaptureFrame &frame);
+void adaptiveService();
 void stopTimedAcquisition();
 void restartTimedAcquisition();
 void clearCaptureQueue();
@@ -124,7 +157,14 @@ void sdLogFrame(const CaptureFrame &frame);
 void sdService();
 void sdSetup();
 void sdStop();
+bool sdStart(bool preserveEdgeCursor=false);
+void sdRotateIfNeeded();
+void sdLogRateMarker(uint32_t rate,uint8_t reason);
+void sdLogClockMarker(uint32_t epoch,uint32_t uptime,uint8_t source);
+void sdRecoveryService();
+void sdSerialDiagnosticService();
 extern bool sdLogging;
+extern bool sdResumePending;
 void sendAdvancedStatus(Print &out);
 
 // Instrumentacao: a amostragem e cooperativa, atrasos HTTP podem
@@ -136,9 +176,34 @@ uint32_t lastSampleLateMs = 0;
 uint32_t lastHttpUs = 0;
 uint32_t maxHttpUs = 0;
 uint32_t httpRequests = 0;
+// Minimal HTTP timing profiler. Category identifiers are documented by
+// TEST_PLAN_1.1.0_RC5_PT.md and decoded in the System tab.
+uint8_t httpLastEndpoint=0;
+uint8_t httpSlowEndpoint=0;
+uint32_t httpLastHandlerUs=0;
+uint32_t httpLastFlushUs=0;
+uint32_t httpLastStopUs=0;
+uint32_t httpMaxHandlerUs=0;
+uint32_t httpMaxFlushUs=0;
+uint32_t httpMaxStopUs=0;
+uint32_t httpSlowRequests=0; // >2 seconds, excluding delegated CSV body transfer.
+uint32_t httpSlowestMs=0;
+uint32_t lastHttpActivityMs = 0; // A request was accepted: the link is usable.
 uint32_t lastLoopGapMs = 0;
 uint32_t maxLoopGapMs = 0;
 uint32_t previousLoopMs = 0;
+
+// Marcadores de arranque: tempos absolutos desde o reset (millis).
+// Sem temporizadores adicionais nem escrita na EEPROM/SD.
+uint32_t bootGptMs=0;
+uint32_t bootWifiMs=0;
+uint32_t bootClockMs=0;
+uint32_t bootHttpReadyMs=0;
+uint32_t bootSdInitMs=0;
+uint32_t bootSdRecordingMs=0;
+uint32_t bootFirstHttpMs=0;
+uint8_t bootClockNtpOk=0;
+
 
 // FASE 3: aquisicao continua ou captura por trigger.
 // 0 = continuo; 1 = armado; 2 = a capturar pos-trigger; 3 = congelado.
@@ -173,6 +238,7 @@ volatile uint8_t digitalEdgeHead = 0;   // proxima posicao de escrita
 volatile uint8_t digitalEdgeUsed = 0;
 volatile uint32_t digitalEdgeSerial = 0;
 volatile uint32_t digitalEdgeOverwritten = 0;
+volatile uint32_t digitalTimestampUnaligned = 0;
 volatile uint8_t digitalPrevious[2] = {0, 0};
 uint32_t nextSimEdgeMs[2] = {0, 0};
 
@@ -207,6 +273,9 @@ void resetDigitalEdgeTracking() {
   }
 }
 
+void recordPhysicalEdge(uint8_t idx,uint32_t instantMs);
+void observeAcEdge(uint8_t idx,uint32_t instantMs);
+
 // Simulacao temporal exacta: mesmo que o loop atrase, recupera os
 // flancos sintéticos que ocorreram, com a data devida, nao com a data
 // tardia da leitura. O modo fisico usa as interrupcoes D2/D3.
@@ -232,6 +301,8 @@ void serviceSimulatedEdges(uint32_t now) {
     nextSimEdgeMs[index]+=level ? onMs : (period-onMs);
     if(channels[id].type != DIGITAL) continue;
     appendDigitalEdge(id,level,boundary,0);
+    recordPhysicalEdge(index,boundary);
+    observeAcEdge(index,boundary);
     if(triggerState==1 && !pendingDigitalTrigger &&
        triggerChannel==id &&
        ((triggerCondition==1 && level)||(triggerCondition==2 && !level))) {
@@ -240,6 +311,15 @@ void serviceSimulatedEdges(uint32_t now) {
     }
   }
 }
+
+// The implementations are included after AdvancedFeatures.h; these lightweight
+// forward declarations keep the original ISR and ADC order intact.
+void observeAcEdge(uint8_t idx,uint32_t instantMs);
+void recordPhysicalEdge(uint8_t idx,uint32_t instantMs);
+uint8_t acPresenceLevel(uint8_t idx,uint32_t atMs);
+uint8_t digitalModeForChannel(uint8_t id);
+uint8_t processedDigitalLevel(uint8_t idx,uint32_t atMs);
+void digitalStateService(uint32_t now);  // FIX1: declaração antes da primeira chamada
 
 void observeDigitalEdge(uint8_t id) {
   // Na simulacao, as transicoes sinteticas sao criadas por acquire().
@@ -250,8 +330,12 @@ void observeDigitalEdge(uint8_t id) {
   if (level == digitalPrevious[idx]) return;
   digitalPrevious[idx] = level;
   const uint32_t stampUs = micros();
-  const uint32_t tms = millis();
-  appendDigitalEdge(id,level,tms,(uint16_t)(stampUs%1000UL));
+  const DigitalTimestamp stamp = alignDigitalTimestamp(millis(),stampUs);
+  if(!stamp.aligned)++digitalTimestampUnaligned;
+  appendDigitalEdge(id,level,stamp.ms,stamp.subUs);
+  recordPhysicalEdge(idx,stamp.ms);
+  observeAcEdge(idx,stamp.ms);
+  const uint32_t tms=stamp.ms;
 
   if (triggerState == 1 && !pendingDigitalTrigger &&
       triggerChannel == id &&
@@ -265,14 +349,90 @@ void digitalIsrD2() { observeDigitalEdge(6); }
 void digitalIsrD3() { observeDigitalEdge(7); }
 
 // ---------- RELOGIO ----------
+// 64-bit monotonic time is updated in loop; ISR timestamps remain 32-bit.
 uint32_t epochAnchor = 0;
 uint32_t millisAnchor = 0;
 uint8_t clockSource = 0;
+uint64_t uptimeExtendedMs=0;
+uint64_t clockAnchorExtendedMs=0;
+uint32_t previousUptimeTick=0;
+void serviceExtendedTime(){
+  const uint32_t now=millis();
+  uptimeExtendedMs+=(uint32_t)(now-previousUptimeTick);
+  previousUptimeTick=now;
+}
+uint32_t epochForSample(uint32_t sampleTimeMs){
+  if(!clockSource || !epochAnchor)return 0;
+  serviceExtendedTime();
+  const uint32_t age=(uint32_t)(millis()-sampleTimeMs);
+  const int64_t frameExtended=(int64_t)uptimeExtendedMs-(int64_t)age;
+  const int64_t epoch=(int64_t)epochAnchor+(frameExtended-(int64_t)clockAnchorExtendedMs)/1000LL;
+  return epoch>=1700000000LL && epoch<=4294967295LL?(uint32_t)epoch:0;
+}
+void setClockAnchor(uint32_t epoch,uint8_t source);
 // 0: sem hora; 1: NTP; 2: navegador
+
+
+// Lightweight in-RAM incident journal; persistence uses the existing CSV
+// write buffer, NEVER SD I/O inside an ISR or in this function.
+enum HealthCode : uint8_t {
+  EV_BOOT=1, EV_SD_ON=2, EV_SD_OFF=3, EV_SD_FAIL=4,
+  EV_WIFI_RETRY=5, EV_WIFI_OK=6, EV_CLOCK=7, EV_LAYOUT=8,
+  EV_RATE=9, EV_FIFO_LOSS=10, EV_PRIOR_UNCLEAN=11, EV_SLOW_HTTP=12
+};
+constexpr uint8_t HEALTH_EVENTS=32;
+struct HealthEvent{uint32_t seq,timeMs;int32_t detail;uint8_t code;};
+HealthEvent healthEvents[HEALTH_EVENTS]={};
+uint8_t healthNext=0;
+uint32_t healthSerial=0;
+uint32_t healthOverwrites=0;
+uint32_t healthSavedSeq=0;
+void healthEvent(uint8_t code,int32_t detail=0){
+  HealthEvent &e=healthEvents[healthNext];
+  e.seq=++healthSerial;e.timeMs=millis();e.detail=detail;e.code=code;
+  healthNext=(uint8_t)((healthNext+1)%HEALTH_EVENTS);
+  if(healthSerial>HEALTH_EVENTS)++healthOverwrites;
+}
+void setClockAnchor(uint32_t epoch,uint8_t source){
+  if(epoch<1700000000UL)return;
+  serviceExtendedTime();
+  epochAnchor=epoch;
+  millisAnchor=millis();
+  clockAnchorExtendedMs=uptimeExtendedMs;
+  clockSource=source;
+  healthEvent(EV_CLOCK,(int32_t)source);
+  // If a CSV was opened without time, preserve this anchor as a marker.
+  // Older unknown-time rows are NEVER retrospectively dated.
+  sdLogClockMarker(epoch,millisAnchor,source);
+}
 
 // ---------- REDE E MATRIZ ----------
 WiFiServer server(80);
 bool usingAccessPoint = false;
+// Cooperative STA recovery. These counters are diagnostic; WiFi.begin()
+// itself may still block in the WiFiS3 firmware, so no hard real-time claim.
+uint32_t wifiRecoveryAttempts=0;
+uint32_t wifiRecoveries=0;
+uint32_t wifiUnhealthySinceMs=0;
+uint32_t wifiLastRecoveryAttemptMs=0;
+uint32_t wifiLastGoodMs=0;
+bool wifiLinkPreviouslyHealthy=false;
+bool wifiLinkHealthy=false;
+uint8_t wifiNextNetwork=0;
+// Separate AP fallback recovery from the deliberately disabled STA link
+// recovery experiment. Only one STA attempt per AP recovery interval.
+#ifndef ODL_AP_STA_RECOVERY
+#define ODL_AP_STA_RECOVERY 1
+#endif
+constexpr uint32_t ODL_AP_RETRY_INTERVAL_MS=120000UL;
+uint32_t wifiApEnteredMs=0;
+uint32_t wifiApLastAttemptMs=0;
+uint16_t wifiBootLastBeginDurationMs=0;
+uint8_t wifiBootAttempts=0;
+uint8_t wifiBootLastStatus=WL_IDLE_STATUS;
+uint16_t wifiApRetryAttempts=0;
+uint16_t wifiApRecoveries=0;
+
 ArduinoLEDMatrix matrix;
 
 // Matriz 12 x 8: as mesmas fontes temporizadas utilizadas na Web.
@@ -339,23 +499,38 @@ void saveSettings() {
   saveAdvancedSettings();
 }
 
+// Configurar apenas A0..A5. D2/D3 têm IRQ ativa; chamar pinMode()
+// nesses pinos depois de attachInterrupt() remove IRQ_ENABLE no core Renesas.
 void configurePins() {
-  for (uint8_t i = 0; i < CHANNELS; i++) {
-    if (channels[i].type == DIGITAL) {
-      pinMode(channelPins[i], INPUT_PULLUP);
-    } else {
-      pinMode(channelPins[i], INPUT);
-    }
+  for (uint8_t i=0; i<6; ++i) pinMode(channelPins[i],INPUT);
+}
+
+// Só no arranque, antes de instalar as interrupções.
+void configureDigitalInputs() {
+  for(uint8_t i=6; i<CHANNELS; ++i)
+    pinMode(channelPins[i],channels[i].type==DIGITAL?INPUT_PULLUP:INPUT);
+}
+
+// Reconfigurar o IRQ exclusivamente quando o PRÓPRIO canal digital muda.
+void configureDigitalInterrupt(uint8_t id) {
+  if(id<6 || id>=CHANNELS) return;
+  const uint8_t pin=channelPins[id];
+  detachInterrupt(digitalPinToInterrupt(pin));
+  pinMode(pin,channels[id].type==DIGITAL?INPUT_PULLUP:INPUT);
+  if(channels[id].type==DIGITAL){
+    if(id==6) attachInterrupt(digitalPinToInterrupt(pin),digitalIsrD2,CHANGE);
+    else attachInterrupt(digitalPinToInterrupt(pin),digitalIsrD3,CHANGE);
   }
 }
 
 // Reserva automatica por numero de canais.
 // Cada registo: timestamp 4 bytes +
 // 2 bytes por canal activo.
-void rebuildHistory() {
+void rebuildHistory(bool preserveDigitalEdges=false) {
   // Um ficheiro SD tem lista fixa de canais; nao mudar o formato a meio.
-  if(sdLogging)sdStop();
+  if(sdLogging){sdStop();sdResumePending=true;}
   ++historyGeneration;
+  layoutEpochMs = millis();
   activeCount = 0;
 
   for (uint8_t i = 0; i < CHANNELS; i++) {
@@ -375,9 +550,10 @@ void rebuildHistory() {
   matrixTrackedChannel = 255;  // Reconstruir plot se mudar configuracao/simulacao.
   triggerState = 0;   // Mudanca da disposicao invalida captura anterior.
   pendingDigitalTrigger = false;
-  configurePins();
+  configurePins(); // somente canais ANALOGICOS; preservar IRQ de D2/D3
   resetAlarms();
-  resetDigitalEdgeTracking();
+  healthEvent(EV_LAYOUT,(int32_t)historyGeneration);
+  if(!preserveDigitalEdges) resetDigitalEdgeTracking();
 }
 
 // ---------- AQUISICAO ----------
@@ -429,6 +605,8 @@ uint16_t readChannel(uint8_t id, uint32_t now) {
   }
 
   if (channels[id].type == DIGITAL) {
+    if(id>=6 && digitalModeForChannel(id)!=0)
+      return processedDigitalLevel(id-6,now);
     return digitalRead(channelPins[id]) == LOW;
   }
 
@@ -606,6 +784,7 @@ void commitFrame(const CaptureFrame &frame) {
   if (used < capacity) ++used;
   ++acquiredSamples;
   sdLogFrame(frame);
+  adaptiveReviewFrame(frame);
   evaluateAlarms(now);
 
   // O trigger analogico detectado nesta amostra inclui a amostra de disparo.
@@ -643,6 +822,69 @@ void consumeCaptureQueue() {
     if (!hasFrame) break;
     if (triggerState != 3) commitFrame(frame);
   }
+}
+
+
+// Adaptive acquisition: explicitly enabled, never auto-enabled on boot.
+// A baseline interval is shortened after a measured analog step or D2/D3
+// interrupt, and returns after the hold interval. Existing pre-event rows
+// remain at the baseline cadence; no retroactive high-rate samples exist.
+struct AdaptiveState {
+  bool enabled=false,bursting=false,pending=false;
+  uint32_t baselineMs=1000,fastMs=250,holdMs=10000,thresholdRaw=40;
+  uint32_t lastEventMs=0,lastRateChangeMs=0,lastEdgeSerial=0;
+  uint32_t transitions=0;
+  bool primed[6] = {false,false,false,false,false,false};
+  uint16_t lastRaw[6] = {};
+} adaptive;
+void adaptiveReviewFrame(const CaptureFrame &frame){
+  if(!adaptive.enabled||triggerState!=0)return;
+  bool change=false;
+  for(uint8_t i=0;i<activeCount;++i){
+    const uint8_t id=activeIds[i];
+    if(id>=6)continue;
+    const uint16_t raw=frame.values[i];
+    if(adaptive.primed[id]){
+      const uint16_t old=adaptive.lastRaw[id];
+      const uint16_t delta=raw>old?raw-old:old-raw;
+      if(delta>=adaptive.thresholdRaw)change=true;
+    }
+    adaptive.lastRaw[id]=raw;adaptive.primed[id]=true;
+  }
+  if(change){adaptive.pending=true;adaptive.lastEventMs=frame.timeMs;}
+}
+void adaptiveService(){
+  if(!adaptive.enabled||triggerState!=0)return;
+  uint32_t serial;
+  noInterrupts();serial=digitalEdgeSerial;interrupts();
+  if(serial!=adaptive.lastEdgeSerial){
+    adaptive.lastEdgeSerial=serial;
+    adaptive.pending=true;
+    adaptive.lastEventMs=millis();
+  }
+  const uint32_t now=millis();
+  const bool wantBurst=adaptive.pending||
+    (adaptive.bursting&&(uint32_t)(now-adaptive.lastEventMs)<adaptive.holdMs);
+  if(wantBurst==adaptive.bursting){adaptive.pending=false;return;}
+  // Avoid rapid timer reconfiguration and preserve priority for a backed-up FIFO.
+  if(adaptive.lastRateChangeMs && (uint32_t)(now-adaptive.lastRateChangeMs)<500UL)return;
+  if(!acquisitionTimerReady)return;
+  // No FIFO frames are dropped intentionally: stop the timer, drain, rearm.
+  stopTimedAcquisition();
+  consumeCaptureQueue();
+  const uint32_t newRate=wantBurst?adaptive.fastMs:adaptive.baselineMs;
+  sampleMs=newRate;
+  restartTimedAcquisition();
+  if(!acquisitionTimerReady){
+    adaptive.enabled=false;adaptive.bursting=false;
+    healthEvent(EV_SD_FAIL,-3);return;
+  }
+  adaptive.bursting=wantBurst;
+  adaptive.pending=false;
+  adaptive.lastRateChangeMs=millis();
+  ++adaptive.transitions;
+  healthEvent(EV_RATE,(int32_t)newRate);
+  sdLogRateMarker(newRate,adaptive.bursting?1:0);
 }
 
 void getRecord(uint16_t index,
@@ -871,9 +1113,13 @@ void serviceMatrixDuringHttp() { serviceMatrix(millis()); }
 void serviceBackgroundDuringPage() {
   const uint32_t now=millis();
   serviceSimulatedEdges(now);
+  digitalStateService(now);
   processDigitalAlarmEvents();
   servicePendingTrigger();
   if(acquisitionTimerReady)consumeCaptureQueue();
+  // HTTP transfers must not starve SD flushes or digital-edge journaling.
+  // This is invoked only outside ISRs and not from within sdService().
+  sdService();
   serviceMatrix(now);
 }
 
@@ -886,35 +1132,54 @@ public:
   explicit BufferedHttpPrint(WiFiClient &client):client_(client){}
   using Print::write;
   size_t write(uint8_t c) override {
+    if(failed_)return 0;
     if(filled_==sizeof(bytes_))flushBlock();
+    if(failed_)return 0;
     bytes_[filled_++]=c;
     return 1;
   }
   size_t write(const uint8_t *buf,size_t len) override {
-    const size_t requested=len;
-    while(len){
+    size_t accepted=0;
+    while(len && !failed_){
       if(filled_==sizeof(bytes_))flushBlock();
+      if(failed_)break;
       const size_t n=min(len,sizeof(bytes_)-filled_);
       memcpy(bytes_+filled_,buf,n);
-      filled_+=n;buf+=n;len-=n;
+      filled_+=n;buf+=n;len-=n;accepted+=n;
     }
-    return requested;
+    return accepted;
   }
+  // WiFiS3 may briefly reject a block while its TX queue is busy.
+  // Never discard its unwritten suffix: that corrupts streamed JSON.
+  // Retry with a bounded timeout, servicing the acquisition queue.
   void flushBlock() {
+    if(failed_||!filled_)return;
     size_t written=0;
+    uint32_t lastProgressMs=millis();
     while(written<filled_){
-      size_t n=client_.write(bytes_+written,filled_-written);
-      if(!n)break;
-      written+=n;
+      const size_t n=client_.write(bytes_+written,filled_-written);
+      if(n){
+        written+=n;
+        lastProgressMs=millis();
+        continue;
+      }
+      if(!client_.connected() || (uint32_t)(millis()-lastProgressMs)>1200UL){
+        failed_=true;
+        break;
+      }
+      serviceBackgroundDuringPage();
+      delay(1);
     }
     filled_=0;
     serviceMatrixDuringHttp();
   }
-  void finish(){if(filled_)flushBlock();}
+  void finish(){if(!failed_ && filled_)flushBlock();}
+  bool failed()const{return failed_;}
 private:
   WiFiClient &client_;
   uint8_t bytes_[256];
   size_t filled_=0;
+  bool failed_=false;
 };
 
 void sendShortJson(WiFiClient &c,const char* body){
@@ -1015,13 +1280,33 @@ void jsonText(Print &c, const char *s) {
 }
 
 #include "AdvancedFeatures.h"
+#include "DigitalProcessing.h"
 #include "OptionalSD.h"
+#include "SDHistory.h"
+
+
+void sendHealthEvents(WiFiClient &c){
+  BufferedHttpPrint out(c);headers(out,"application/json");
+  out.print(F("{\"serial\":"));out.print(healthSerial);
+  out.print(F(",\"events\":["));
+  const uint8_t count=(uint8_t)min((uint32_t)HEALTH_EVENTS,healthSerial);
+  for(uint8_t i=0;i<count;++i){
+    const uint8_t index=(uint8_t)((healthNext+HEALTH_EVENTS-count+i)%HEALTH_EVENTS);
+    const HealthEvent &e=healthEvents[index];
+    if(i)out.print(',');
+    out.print('[');out.print(e.seq);out.print(',');out.print(e.timeMs);
+    out.print(',');out.print(e.code);out.print(',');out.print(e.detail);out.print(']');
+  }
+  out.println(F("]}"));out.finish();
+}
 
 void sendStatus(WiFiClient &c) {
   BufferedHttpPrint out(c);
   headers(out, "application/json");
 
-  out.print(F("{\"version\":\"1.0.3\","));
+  out.print(F("{\"version\":\""));
+  out.print(ODL_FIRMWARE_VERSION);
+  out.print(F("\","));
   out.print(F("\"simulation\":"));
   out.print(simulation ? 1 : 0);
 
@@ -1030,6 +1315,9 @@ void sendStatus(WiFiClient &c) {
 
   out.print(F(",\"bytes\":"));
   out.print(HISTORY_BYTES);
+
+  out.print(F(",\"layoutEpochMs\":"));
+  out.print(layoutEpochMs);
 
   out.print(F(",\"recordBytes\":"));
   out.print(recordBytes);
@@ -1067,6 +1355,13 @@ void sendStatus(WiFiClient &c) {
 
   out.print(F(",\"clockSource\":"));
   out.print(clockSource);
+  out.print(F(",\"adaptive\":{\"enabled\":"));out.print(adaptive.enabled?1:0);
+  out.print(F(",\"burst\":"));out.print(adaptive.bursting?1:0);
+  out.print(F(",\"baseMs\":"));out.print(adaptive.baselineMs);
+  out.print(F(",\"fastMs\":"));out.print(adaptive.fastMs);
+  out.print(F(",\"holdMs\":"));out.print(adaptive.holdMs);
+  out.print(F(",\"deltaRaw\":"));out.print(adaptive.thresholdRaw);
+  out.print(F(",\"transitions\":"));out.print(adaptive.transitions);out.print('}');
 
   out.print(F(",\"ip\":"));
   jsonText(out, WiFi.localIP().toString().c_str());
@@ -1087,6 +1382,11 @@ void sendStatus(WiFiClient &c) {
     out.print(F("{\"id\":"));
     out.print(i);
 
+    if(i>=6){
+      out.print(F(",\"digitalMode\":"));out.print(digitalProcessing.mode[i-6]);
+      out.print(F(",\"digitalInvert\":"));out.print(digitalProcessing.invert[i-6]);
+      out.print(F(",\"digitalDebounceMs\":"));out.print(digitalProcessing.debounceMs[i-6]);
+    }
     out.print(F(",\"pin\":"));
     jsonText(out, i < 6
                   ? (String("A") + i).c_str()
@@ -1137,6 +1437,19 @@ void sendStatus(WiFiClient &c) {
   out.finish();
 }
 
+// Forward declarations for the NTP diagnostics below. The definitions and
+// initializations are kept together with the NTP retry logic later in this file.
+extern uint8_t ntpQueries;
+extern bool ntpRetryDone;
+extern uint32_t ntpLastQueryDurationMs;
+extern uint32_t ntpMaxQueryDurationMs;
+#ifdef ODL_NTP_SERVER
+extern uint8_t ntpUdpReplies;
+extern uint8_t ntpUdpTimeouts;
+extern uint8_t ntpUdpErrors;
+extern uint32_t ntpUdpLastRoundtripMs;
+#endif
+
 void sendDiagnostics(WiFiClient &c) {
   BufferedHttpPrint out(c);
   headers(out,"application/json");
@@ -1147,6 +1460,37 @@ void sendDiagnostics(WiFiClient &c) {
   out.print(F(",\"lastHttpUs\":")); out.print(lastHttpUs);
   out.print(F(",\"maxHttpUs\":")); out.print(maxHttpUs);
   out.print(F(",\"httpRequests\":")); out.print(httpRequests);
+  out.print(F(",\"uptimeMs\":"));out.print(millis());
+  out.print(F(",\"uptimeWraps\":"));out.print((uint32_t)(uptimeExtendedMs>>32));
+  out.print(F(",\"healthEvents\":"));out.print(healthSerial);
+  out.print(F(",\"healthOverwrites\":"));out.print(healthOverwrites);
+  out.print(F(",\"adaptiveTransitions\":"));out.print(adaptive.transitions);
+  out.print(F(",\"bootGptMs\":"));out.print(bootGptMs);
+  out.print(F(",\"bootWifiMs\":"));out.print(bootWifiMs);
+  out.print(F(",\"bootClockMs\":"));out.print(bootClockMs);
+  out.print(F(",\"bootHttpReadyMs\":"));out.print(bootHttpReadyMs);
+  out.print(F(",\"bootSdInitMs\":"));out.print(bootSdInitMs);
+  out.print(F(",\"bootSdRecordingMs\":"));out.print(bootSdRecordingMs);
+  out.print(F(",\"bootFirstHttpMs\":"));out.print(bootFirstHttpMs);
+  out.print(F(",\"bootClockNtpOk\":"));out.print(bootClockNtpOk);
+  out.print(F(",\"ntpQueries\":"));out.print(ntpQueries);
+  out.print(F(",\"ntpRetryDone\":"));out.print(ntpRetryDone?1:0);
+  out.print(F(",\"ntpSynced\":"));out.print(clockSource==1?1:0);
+  out.print(F(",\"ntpLastQueryMs\":"));out.print(ntpLastQueryDurationMs);
+  out.print(F(",\"ntpMaxQueryMs\":"));out.print(ntpMaxQueryDurationMs);
+  out.print(F(",\"ntpMode\":"));out.print(
+#ifdef ODL_NTP_SERVER
+    2
+#else
+    1
+#endif
+  ); // 1=coprocessor, 2=explicit UDP server
+#ifdef ODL_NTP_SERVER
+  out.print(F(",\"ntpUdpReplies\":"));out.print(ntpUdpReplies);
+  out.print(F(",\"ntpUdpTimeouts\":"));out.print(ntpUdpTimeouts);
+  out.print(F(",\"ntpUdpErrors\":"));out.print(ntpUdpErrors);
+  out.print(F(",\"ntpUdpLastRoundtripMs\":"));out.print(ntpUdpLastRoundtripMs);
+#endif
   out.print(F(",\"lastLoopGapMs\":")); out.print(lastLoopGapMs);
   out.print(F(",\"maxLoopGapMs\":")); out.print(maxLoopGapMs);
   out.print(F(",\"matrixWindowMs\":")); out.print(matrixWindowMs);
@@ -1163,6 +1507,9 @@ void sendDiagnostics(WiFiClient &c) {
   out.print(F(",\"timerMode\":")); out.print(acquisitionTimerReady ? 1 : 0);
   out.print(F(",\"irqTicks\":")); out.print(ticks);
   out.print(F(",\"queueDrops\":")); out.print(qDrops);
+  out.print(F(",\"queueCapacity\":"));out.print(CAPTURE_QUEUE_SIZE-1);
+  out.print(F(",\"queueDropsBoot\":"));out.print(bootQueueDrops);
+  out.print(F(",\"queueDropsRuntime\":"));out.print(qDrops-bootQueueDrops);
   out.print(F(",\"queueDepth\":")); out.print(depth);
   out.print(F(",\"maxQueueDepth\":")); out.print(maxDepth);
   out.print(F(",\"maxIrqJitterMs\":")); out.print(irqErr);
@@ -1177,9 +1524,66 @@ void sendDiagnostics(WiFiClient &c) {
   out.print(F(",\"edgesStored\":")); out.print(edgeCount);
   out.print(F(",\"edgesOverwritten\":")); out.print(edgeLost);
   out.print(F(",\"edgesSerial\":")); out.print(edgeSerial);
+  out.print(F(",\"timestampUnaligned\":")); out.print(digitalTimestampUnaligned);
+  out.print(F(",\"digital\":["));
+  for(uint8_t i=0;i<2;++i){
+    if(i)out.print(',');
+    uint8_t raw;uint32_t total,last;
+    noInterrupts();raw=digitalPrevious[i];total=physicalEdgeCount[i];last=physicalLastEdgeMs[i];interrupts();
+    out.print(F("{\"pin\":\"D"));out.print(i+2);
+    out.print(F("\",\"mode\":"));out.print(digitalProcessing.mode[i]);
+    out.print(F(",\"raw\":"));out.print(raw);
+    out.print(F(",\"state\":"));out.print(processedDigitalLevel(i,millis()));
+    out.print(F(",\"inverted\":"));out.print(digitalProcessing.invert[i]);
+    out.print(F(",\"debounceMs\":"));out.print(digitalProcessing.debounceMs[i]);
+    out.print(F(",\"edgesTotal\":"));out.print(total);
+    out.print(F(",\"edgesPerSecond\":"));out.print(edgeRatePerSecond[i]);
+    out.print(F(",\"lastEdgeAgeMs\":"));out.print(total?millis()-last:0);
+    out.print('}');
+  }
+  out.print(']');
   out.print(F(",\"alarmTotal\":"));out.print(alarmTotal);
   out.print(F(",\"alarmEdgeGaps\":"));out.print(alarmEdgeGaps);
   out.print(F(",\"sdLogging\":"));out.print(sdLogging?1:0);
+  out.print(F(",\"sdReady\":"));out.print(sdReady?1:0);
+  out.print(F(",\"sdInitAttempts\":"));out.print(sdInitAttempts);
+  out.print(F(",\"sdRecoveries\":"));out.print(sdRecoveries);
+  out.print(F(",\"sdRetryHalted\":"));out.print((!sdReady&&sdInitAttempts>=SD_MAX_AUTO_INIT_ATTEMPTS)?1:0);
+  out.print(F(",\"sdSpiRearmAttempts\":"));out.print(sdSpiRearmAttempts);
+  out.print(F(",\"sdSpiRearmSuccesses\":"));out.print(sdSpiRearmSuccesses);
+  out.print(F(",\"sdPartialWrites\":"));out.print(sdPartialWrites);
+  out.print(F(",\"sdDroppedBytes\":"));out.print(sdDroppedBytes);
+  out.print(F(",\"wifiStatus\":"));out.print((int)WiFi.status());
+  out.print(F(",\"wifiIpValid\":"));out.print(WiFi.localIP() == IPAddress(0,0,0,0) ? 0 : 1);
+  out.print(F(",\"wifiAutoRecovery\":"));out.print(ODL_WIFI_AUTO_RECOVERY ? 1 : 0);
+  out.print(F(",\"wifiRecoveryAttempts\":"));out.print(wifiRecoveryAttempts);
+  out.print(F(",\"wifiRecoveries\":"));out.print(wifiRecoveries);
+  out.print(F(",\"wifiBootAttempts\":"));out.print(wifiBootAttempts);
+  out.print(F(",\"wifiBootLastStatus\":"));out.print(wifiBootLastStatus);
+  out.print(F(",\"wifiBootLastBeginMs\":"));out.print(wifiBootLastBeginDurationMs);
+  out.print(F(",\"wifiApAutoRecovery\":"));out.print(ODL_AP_STA_RECOVERY ? 1 : 0);
+  out.print(F(",\"wifiApRetryAttempts\":"));out.print(wifiApRetryAttempts);
+  out.print(F(",\"wifiApRecoveries\":"));out.print(wifiApRecoveries);
+  out.print(F(",\"httpLastEndpoint\":"));out.print(httpLastEndpoint);
+  out.print(F(",\"httpSlowEndpoint\":"));out.print(httpSlowEndpoint);
+  out.print(F(",\"httpLastHandlerUs\":"));out.print(httpLastHandlerUs);
+  out.print(F(",\"httpLastFlushUs\":"));out.print(httpLastFlushUs);
+  out.print(F(",\"httpLastStopUs\":"));out.print(httpLastStopUs);
+  out.print(F(",\"httpMaxHandlerUs\":"));out.print(httpMaxHandlerUs);
+  out.print(F(",\"httpMaxFlushUs\":"));out.print(httpMaxFlushUs);
+  out.print(F(",\"httpMaxStopUs\":"));out.print(httpMaxStopUs);
+  out.print(F(",\"httpSlowRequests\":"));out.print(httpSlowRequests);
+  out.print(F(",\"httpSlowestMs\":"));out.print(httpSlowestMs);
+  out.print(F(",\"lastHttpActivityAgeMs\":"));out.print(lastHttpActivityMs?(uint32_t)(millis()-lastHttpActivityMs):0);
+  out.print(F(",\"wifiUnhealthyMs\":"));
+#if ODL_WIFI_AUTO_RECOVERY
+  out.print(wifiLinkHealthy?0:(wifiUnhealthySinceMs?(uint32_t)(millis()-wifiUnhealthySinceMs):0));
+#else
+  out.print(0); // Recovery monitor was deliberately disabled.
+#endif
+  out.print(F(",\"sdDownloadActive\":"));out.print(sdDownloadActive?1:0);
+  out.print(F(",\"sdDownloadCompleted\":"));out.print(sdDownloadCompleted);
+  out.print(F(",\"sdDownloadAborted\":"));out.print(sdDownloadAborted);
   out.println('}');
   out.finish();
 }
@@ -1338,9 +1742,13 @@ void sendFastData(WiFiClient &c, const String &url) {
   edgeNewestSerial=digitalEdgeSerial;
   overwrittenCount=digitalEdgeOverwritten;
   if(edgeDelta && eventCountSnapshot &&
+     digitalProcessing.mode[0]==DIGITAL_MODE_EDGES &&
+     digitalProcessing.mode[1]==DIGITAL_MODE_EDGES &&
      (int32_t)(digitalEdges[firstSlot].sequence-edgeAfter)>1) eventGap=true;
   for(uint8_t i=0;i<eventCountSnapshot && edgeCount<DIGITAL_EVENT_BATCH;++i) {
     const DigitalEdge &e=digitalEdges[(firstSlot+i)%DIGITAL_EVENT_CAPACITY];
+    if(e.channel>=6 && e.channel<=7 &&
+       digitalProcessing.mode[e.channel-6]!=DIGITAL_MODE_EDGES)continue;
     if(!edgeDelta || (int32_t)(e.sequence-edgeAfter)>0)
       edgeBatch[edgeCount++]=e;
   }
@@ -1371,7 +1779,15 @@ void sendFastData(WiFiClient &c, const String &url) {
   put16(header+48,edgeCount);
   put32(header+50,edgeNewestSerial);
   put32(header+54,overwrittenCount);
-  put32(header+58,millis()); // Tempo do dispositivo para eixo Web alinhado com matriz.
+  put32(header+58,millis()); // Device uptime for browser's timeline.
+  // Two previously unused bytes in ODLB/v2: opt-in live adaptive state.
+  // ODLB v2 byte62 bits 0-1=adaptive (legacy); bits 2-3=live D2/D3,
+  // bits 4-5=raw D2/D3; bits 6-7 mark live fields as valid.
+  const uint32_t liveAt=millis();
+  header[62]=(adaptive.enabled?1:0)|(adaptive.bursting?2:0)|
+    (processedDigitalLevel(0,liveAt)?4:0)|(processedDigitalLevel(1,liveAt)?8:0)|
+    (digitalPrevious[0]?16:0)|(digitalPrevious[1]?32:0)|192;
+  header[63]=(uint8_t)(adaptive.transitions&0xffU);
   c.write(header,sizeof(header));
   serviceMatrixDuringHttp();
 
@@ -1453,6 +1869,7 @@ void updateChannel(const String &url) {
 
   Channel &ch = channels[id];
   const bool layoutChanged = ch.type != type;
+  const bool analogOnlyChange=layoutChanged && id<6;
   if(layoutChanged){stopTimedAcquisition();consumeCaptureQueue();}
   String name = param(url, "name");
   String color = param(url, "color");
@@ -1510,7 +1927,10 @@ void updateChannel(const String &url) {
   // reiniciamos o historico para nao reinterpretar
   // registos com uma configuracao diferente.
   if(layoutChanged){
-    rebuildHistory();
+    // Reinstalar IRQ só quando D2/D3 mudam. Nunca chamar pinMode()
+    // sobre D2/D3 ao ativar/desativar A0..A5.
+    if(id>=6) configureDigitalInterrupt((uint8_t)id);
+    rebuildHistory(analogOnlyChange);
     lastSampleMs = millis();
     acquire();
     restartTimedAcquisition();
@@ -1534,17 +1954,53 @@ void calibrateNTC(const String &url) {
   if (isfinite(current)) {
     channels[id].temperatureTrim +=
       reference - current;
-    rebuildHistory();
+    rebuildHistory(true); // calibrar analogico nao apaga flancos digitais
   }
   restartTimedAcquisition();
 }
 
 // ---------- SERVIDOR WEB ----------
-extern const char WEB_PAGE[];
+// Endpoint categories: 0=other, 1=status, 2=diagnostics, 3=bin,
+// 4=catalog, 5=history, 6=CSV transfer setup, 7=delete, 8=page,
+// 9=SD status, 10=other SD, 11=data, 12=control.
+static uint8_t httpEndpointCategory(const String &url){
+  if(url=="/api/status")return 1;
+  if(url=="/api/diagnostics")return 2;
+  if(url.startsWith("/api/bin"))return 3;
+  if(url.startsWith("/api/sd/catalog"))return 4;
+  if(url.startsWith("/api/sd/history"))return 5;
+  if(url.startsWith("/api/sd/download"))return 6;
+  if(url=="/api/sd/delete")return 7;
+  if(url=="/" || url=="/index.html")return 8;
+  if(url.startsWith("/api/sd/status"))return 9;
+  if(url.startsWith("/api/sd/"))return 10;
+  if(url.startsWith("/api/data"))return 11;
+  if(url.startsWith("/api/"))return 12;
+  return 0;
+}
+static void recordHttpTiming(uint8_t kind,uint32_t totalUs){
+  httpLastEndpoint=kind;
+  lastHttpUs=totalUs;
+  if(totalUs>maxHttpUs)maxHttpUs=totalUs;
+  if(totalUs>2000000UL){
+    ++httpSlowRequests;
+    if(totalUs/1000UL>httpSlowestMs){
+      httpSlowestMs=totalUs/1000UL;
+      httpSlowEndpoint=kind;
+    }
+  }
+  ++httpRequests;
+}
+extern const uint8_t WEB_PAGE_GZIP[];
+extern const size_t WEB_PAGE_GZIP_LEN;
 
 void handleWeb() {
-  WiFiClient c = server.available();
+  // accept() does not reuse the active downloader socket, unlike
+  // WiFiS3 available() which can return a cached connected client.
+  WiFiClient c = server.accept();
   if (!c) return;
+  lastHttpActivityMs=millis();
+  if(bootFirstHttpMs==0)bootFirstHttpMs=lastHttpActivityMs;
   const uint32_t beganUs=micros();
   c.setTimeout(180);
 
@@ -1558,8 +2014,11 @@ void handleWeb() {
   }
 
   String url = request.substring(p + 1, q);
+  const uint8_t endpointKind=httpEndpointCategory(url);
+  // A CSV transfer keeps its own client socket open across loop() passes.
+  bool delegatedDownload=false;
   const bool post=request.startsWith("POST ");
-  if(post && url=="/api/wifi"){
+  if(post && (url=="/api/wifi"||url=="/api/sd/delete")){
     int contentLength=-1;
     for(uint8_t i=0;i<25;++i){
       String h=c.readStringUntil('\n');h.trim();
@@ -1578,6 +2037,8 @@ void handleWeb() {
       const size_t received=c.readBytes(postBody,(size_t)contentLength);
       if((int)received!=contentLength){
         sendHttpError(c,"400 Bad Request","Corpo incompleto");
+      }else if(url=="/api/sd/delete"){
+        handleSdDelete(c,String(postBody));
       }else if(applyNetworkPost(String(postBody))){
         sendShortJson(c,"{\"ok\":true,\"rebootRequired\":true}");
       }else{
@@ -1614,15 +2075,21 @@ void handleWeb() {
   } else if(url.startsWith("/api/sd/list")){
     sendSdList(c);
 
+  } else if(url.startsWith("/api/sd/catalog")){
+    sendSdCatalog(c);
+
+  } else if(url.startsWith("/api/sd/history?")){
+    sendSdHistory(c,url);
+
   } else if(url.startsWith("/api/sd/download?")){
-    sendSdDownload(c,url);
+    delegatedDownload=beginSdDownload(c,url);
 
   } else if(url.startsWith("/api/sd/start")){
     if(sdStart())sendShortJson(c,"{\"ok\":true}");
     else sendHttpError(c,"503 Service Unavailable","Cartao nao disponivel ou sessao activa");
 
   } else if(url.startsWith("/api/sd/stop")){
-    sdStop();sendShortJson(c,"{\"ok\":true}");
+    sdResumePending=false;sdStop();sendShortJson(c,"{\"ok\":true}");
 
   } else if (url.startsWith("/api/bin")) {
     sendFastData(c, url);
@@ -1631,15 +2098,74 @@ void handleWeb() {
     sendData(c, url);
 
   } else if (url.startsWith("/api/trigger?")) {
-    consumeCaptureQueue();
-    updateTrigger(url);
-    sendControlAck(c,true);
+    if(adaptive.enabled && param(url,"action")!="continuous"){
+      sendHttpError(c,"409 Conflict","Desativar modo adaptativo antes do trigger classico");
+    }else{
+      consumeCaptureQueue();
+      updateTrigger(url);
+      sendControlAck(c,true);
+    }
+
+  } else if (url.startsWith("/api/digital?")) {
+    if(sdLogging){
+      sendHttpError(c,"409 Conflict","Parar SD antes de alterar o modo digital");
+    }else{
+      const int id=param(url,"id").toInt();
+      const int mode=param(url,"mode").toInt();
+      const int invert=param(url,"invert").toInt();
+      const int debounce=param(url,"debounce").toInt();
+      if((id!=6 && id!=7) || mode<0 || mode>2 ||
+         (invert!=0 && invert!=1) ||
+         (debounce!=0 && debounce!=25 && debounce!=100 &&
+          debounce!=250 && debounce!=500 && debounce!=1000)){
+        sendHttpError(c,"400 Bad Request","Parametros digitais invalidos");
+      }else{
+        digitalProcessing.mode[id-6]=(uint8_t)mode;
+        digitalProcessing.invert[id-6]=(uint8_t)invert;
+        digitalProcessing.debounceMs[id-6]=(uint16_t)debounce;
+        resetDigitalEdgeTracking();
+        resetDigitalProcessingRuntime();
+        rebuildHistory(); // Separar layouts de significado diferente.
+        saveDigitalProcessing();
+        sendControlAck(c);
+      }
+    }
 
   } else if (url.startsWith("/api/channel?")) {
-    updateChannel(url);
-    sendControlAck(c);
+    // Snapshot imutavel de canais por ficheiro CSV: primeiro parar SD.
+    if(sdLogging) sendHttpError(c,"409 Conflict",
+      "Parar gravacao SD antes de alterar canais");
+    else {updateChannel(url);sendControlAck(c);}
+
+  } else if (url.startsWith("/api/events")) {
+    sendHealthEvents(c);
+
+  } else if (url.startsWith("/api/adaptive?")) {
+    if(sdLogging){sendHttpError(c,"409 Conflict","Configurar adaptacao antes de iniciar gravacao");}
+    else if(triggerState!=0){sendHttpError(c,"409 Conflict","Utilizar em modo continuo");}
+    else {
+      const bool enabled=param(url,"on").toInt()!=0;
+      const uint32_t fast=(uint32_t)param(url,"fast").toInt();
+      const uint32_t hold=(uint32_t)param(url,"hold").toInt();
+      const uint32_t delta=(uint32_t)param(url,"delta").toInt();
+      if(enabled && !(fast>=100&&fast<sampleMs&&hold>=1000&&hold<=60000&&delta>=1&&delta<=4095)){
+        sendHttpError(c,"400 Bad Request","Intervalos adaptativos invalidos");
+      }else{
+        if(adaptive.bursting){stopTimedAcquisition();consumeCaptureQueue();sampleMs=adaptive.baselineMs;restartTimedAcquisition();}
+        adaptive=AdaptiveState{};
+        adaptive.enabled=enabled;
+        adaptive.baselineMs=sampleMs;
+        if(enabled){adaptive.fastMs=fast;adaptive.holdMs=hold;adaptive.thresholdRaw=delta;}
+        noInterrupts();adaptive.lastEdgeSerial=digitalEdgeSerial;interrupts();
+        sendControlAck(c);
+      }
+    }
 
   } else if (url.startsWith("/api/rate?")) {
+    if(adaptive.enabled){sendHttpError(c,"409 Conflict","Desativar aquisicao adaptativa antes de alterar intervalo");}
+    else if(sdLogging) {
+      sendHttpError(c,"409 Conflict","Parar gravacao SD antes de alterar intervalo");
+    } else {
     uint32_t v = param(url, "ms").toInt();
 
     if (v == 100 || v == 250 || v == 500 || v == 1000 || v == 2000 || v == 5000 || v == 10000) {
@@ -1649,10 +2175,12 @@ void handleWeb() {
       lastSampleMs = millis();
       restartTimedAcquisition();
     }
-
     sendControlAck(c);
+    }
 
   } else if (url.startsWith("/api/sim?")) {
+    if(sdLogging){sendHttpError(c,"409 Conflict","Parar gravacao SD antes de alterar fonte");}
+    else {
     stopTimedAcquisition();
     simulation = param(url, "on").toInt() != 0;
     if (!simulation) {
@@ -1663,6 +2191,7 @@ void handleWeb() {
     acquire();
     restartTimedAcquisition();
     sendControlAck(c);
+    }
 
   } else if (url.startsWith("/api/matrix?")) {
     String vText=param(url,"id");
@@ -1684,7 +2213,8 @@ void handleWeb() {
     sendControlAck(c);
 
   } else if (url.startsWith("/api/cal?")) {
-    if(simulation){
+    if(sdLogging){sendHttpError(c,"409 Conflict","Parar gravacao SD antes de calibrar");}
+    else if(simulation){
       sendHttpError(c,"409 Conflict","Calibracao NTC exige aquisicao real");
     }else{
       calibrateNTC(url);sendControlAck(c);
@@ -1696,13 +2226,16 @@ void handleWeb() {
         param(url, "epoch").c_str(), nullptr, 10);
 
       if (epoch > 1700000000UL) {
-        epochAnchor = epoch;
-        millisAnchor = millis();
-        clockSource = 2;
+        setClockAnchor(epoch,2);
       }
     }
 
-    sendControlAck(c);
+    // Tiny response: client can update its clock without downloading all settings.
+    char answer[116];
+    snprintf(answer,sizeof(answer),
+      "{\"ok\":true,\"epoch\":%lu,\"clockMillis\":%lu,\"clockSource\":%u}",
+      (unsigned long)epochAnchor,(unsigned long)millisAnchor,(unsigned)clockSource);
+    sendShortJson(c,answer);
 
   } else if (url.startsWith("/api/save")) {
     consumeCaptureQueue();
@@ -1711,112 +2244,489 @@ void handleWeb() {
     sendControlAck(c);
 
   } else {
-    headers(c, "text/html; charset=utf-8");
-    // HTML em blocos; permite desenhar a matriz e descarregar a FIFO.
-    const size_t pageLength=strlen(WEB_PAGE);
-    for(size_t start=0;start<pageLength;start+=384){
-      const size_t length=min((size_t)384,pageLength-start);
-      c.write((const uint8_t*)WEB_PAGE+start,length);
+    // A compacted copy of WebPage.html is stored in FLASH.
+    // Browsers, including Safari/iOS, decompress gzip automatically.
+    // Keep acquisition/SD serviced between HTTP chunks.
+    c.println(F("HTTP/1.1 200 OK"));
+    c.println(F("Content-Type: text/html; charset=utf-8"));
+    c.println(F("Content-Encoding: gzip"));
+    c.print(F("Content-Length: "));
+    c.println(WEB_PAGE_GZIP_LEN);
+    c.println(F("Cache-Control: no-store"));
+    c.println(F("Vary: Accept-Encoding"));
+    c.println(F("Connection: close"));
+    c.println();
+    // The compressed page is ~40 KiB. 512-byte writes need about half as
+    // many WiFiS3 modem transactions as the former 256-byte chunks.
+    // Keep serving acquisition/SD between writes, not inside the ISR.
+    const size_t pageTxChunk=512;
+    for(size_t start=0;start<WEB_PAGE_GZIP_LEN;start+=pageTxChunk){
+      const size_t length=min(pageTxChunk,WEB_PAGE_GZIP_LEN-start);
+      size_t sent=0;
+      uint8_t retries=0;
+      while(sent<length && retries<3){
+        const size_t n=c.write(WEB_PAGE_GZIP+start+sent,length-sent);
+        if(n==0){
+          ++retries;
+          serviceBackgroundDuringPage();
+        }else{
+          sent+=n;
+          retries=0;
+        }
+      }
+      if(sent<length)break; // Incomplete Content-Length: browser rejects response.
       serviceBackgroundDuringPage();
     }
   }
 
-  // Conservamos flush() para garantir que o buffer da resposta sai
-  // antes de fechar a ligacao; o diagnostico mede o custo real.
+  // Profile response construction vs WiFiS3 flush/close separately. Each
+  // modem operation can block. No Wi-Fi commands run in acquisition ISRs.
+  const uint32_t preparedUs=micros();
+  httpLastHandlerUs=preparedUs-beganUs;
+  if(httpLastHandlerUs>httpMaxHandlerUs)httpMaxHandlerUs=httpLastHandlerUs;
+  if(delegatedDownload){
+    // sdDownloadService() owns this socket until the body is transmitted.
+    httpLastFlushUs=0;httpLastStopUs=0;
+    recordHttpTiming(endpointKind,preparedUs-beganUs);
+    return;
+  }
   c.flush();
+  const uint32_t flushedUs=micros();
+  httpLastFlushUs=flushedUs-preparedUs;
+  if(httpLastFlushUs>httpMaxFlushUs)httpMaxFlushUs=httpLastFlushUs;
   c.stop();
-  uint32_t elapsedUs=micros()-beganUs;
-  lastHttpUs=elapsedUs;
-  maxHttpUs=max(maxHttpUs,elapsedUs);
-  ++httpRequests;
+  const uint32_t stoppedUs=micros();
+  httpLastStopUs=stoppedUs-flushedUs;
+  if(httpLastStopUs>httpMaxStopUs)httpMaxStopUs=httpLastStopUs;
+  recordHttpTiming(endpointKind,stoppedUs-beganUs);
 }
 
 // ---------- WI-FI ----------
 
-void connectWiFi() {
-  WiFi.setHostname("opendatalogger");
+// Diagnostic STA connect helper. WiFiS3 WiFi.begin() may block internally
+// for ~10 s; don't add another blind 8-second wait after it returns.
+// Acquisition IRQ keeps running; consume the FIFO between attempts.
+static void serviceWiFiBootQueue(){
+  consumeCaptureQueue();
+  serviceSimulatedEdges(millis());
+  processDigitalAlarmEvents();
+  serviceMatrix(millis());
+}
 
-  if (WiFi.status() == WL_NO_MODULE) {
-    Serial.println("ERRO: Modulo Wi-Fi indisponivel!");
+static bool tryStationNetwork(uint8_t idx,uint8_t attempt){
+  if(idx>=2 || !networkSettings.ssid[idx][0])return false;
+  Serial.print(F("Wi-Fi STA: rede "));
+  Serial.print(networkSettings.ssid[idx]);
+  Serial.print(F(", tentativa "));
+  Serial.println(attempt);
+
+  // WiFi.end() is handled by the caller between *failed* attempts.
+  const uint32_t began=millis();
+  const int beginStatus=WiFi.begin(networkSettings.ssid[idx],networkSettings.password[idx]);
+  const uint32_t elapsed=millis()-began;
+  if(!wifiApRetryAttempts){
+    if(wifiBootAttempts<255)++wifiBootAttempts;
+    wifiBootLastBeginDurationMs=elapsed>65535UL?65535:(uint16_t)elapsed;
+    wifiBootLastStatus=(uint8_t)beginStatus;
+  }
+  Serial.print(F("WiFi.begin: estado="));Serial.print(beginStatus);
+  Serial.print(F(", duracao="));Serial.print(elapsed);
+  Serial.println(F(" ms"));
+  serviceWiFiBootQueue();
+
+  // Some coprocessor versions return IDLE while connecting. Only poll in
+  // that specific case, for up to 1.5 s, and do not spin after hard failure.
+  if(beginStatus==WL_IDLE_STATUS){
+    const uint32_t waitStart=millis();
+    while(WiFi.status()==WL_IDLE_STATUS &&
+          (uint32_t)(millis()-waitStart)<1500UL){
+      delay(100);
+      serviceWiFiBootQueue();
+    }
+  }
+  const int finalStatus=WiFi.status();
+  if(finalStatus!=WL_CONNECTED){
+    Serial.print(F("Wi-Fi STA: sem ligacao, estado="));
+    Serial.println(finalStatus);
+    return false;
+  }
+  // Association is not usable until DHCP grants a non-zero address.
+  const uint32_t dhcpStart=millis();
+  while(WiFi.localIP()==IPAddress(0,0,0,0) &&
+        (uint32_t)(millis()-dhcpStart)<4000UL){
+    delay(200);
+    serviceWiFiBootQueue();
+  }
+  if(WiFi.localIP()==IPAddress(0,0,0,0)){
+    Serial.println(F("Wi-Fi STA: associado, mas DHCP sem IP"));
+    return false;
+  }
+  usingAccessPoint=false;
+  Serial.println(F("Modo Station activo"));
+  Serial.print(F("IP: "));Serial.println(WiFi.localIP());
+  Serial.print(F("Gateway: "));Serial.println(WiFi.gatewayIP());
+  Serial.print(F("DNS: "));Serial.println(WiFi.dnsIP());
+  return true;
+}
+
+static void clearWiFiAttempt(){
+  WiFi.end();
+  // In addition to allowing the modem to settle, use the idle time to
+  // drain the 128-frame IRQ FIFO before another blocking WiFi.begin().
+  for(uint8_t n=0;n<3;++n){delay(100);serviceWiFiBootQueue();}
+}
+
+static bool startFallbackAccessPoint(){
+  Serial.println(F("Wi-Fi: modo Access Point de contingencia"));
+  const int status=WiFi.beginAP(networkSettings.apName,networkSettings.apPassword);
+  if(status!=WL_AP_LISTENING){
+    Serial.print(F("ERRO: Access Point nao iniciou, estado="));
+    Serial.println(status);
+    usingAccessPoint=false;
+    return false;
+  }
+  usingAccessPoint=true;
+  wifiApEnteredMs=millis();
+  delay(300);
+  serviceWiFiBootQueue();
+  Serial.println(F("Access Point activo!"));
+  Serial.print(F("SSID: "));Serial.println(networkSettings.apName);
+  Serial.print(F("Abrir: http://"));Serial.println(WiFi.localIP());
+  return true;
+}
+
+void connectWiFi(){
+  WiFi.setHostname("opendatalogger");
+  if(WiFi.status()==WL_NO_MODULE){
+    Serial.println(F("ERRO: Modulo Wi-Fi indisponivel!"));
     return;
   }
 
-  // Primeiro tenta as redes configuradas
-  for (uint8_t i = 0; i < 2; i++) {
-    if (strlen(networkSettings.ssid[i]) == 0) continue;
-
-    Serial.print("A tentar rede: ");
-    Serial.println(networkSettings.ssid[i]);
-
-    WiFi.begin(networkSettings.ssid[i], networkSettings.password[i]);
-
-    uint32_t start = millis();
-
-    while (WiFi.status() != WL_CONNECTED &&
-           millis() - start < 8000UL) {
-      delay(100);
-      consumeCaptureQueue();
-      serviceSimulatedEdges(millis());
-      processDigitalAlarmEvents();
-      serviceMatrix(millis());
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.println("Modo Station activo");
-      Serial.print("IP: ");
-      Serial.println(WiFi.localIP());
-      Serial.print("Gateway: ");
-      Serial.println(WiFi.gatewayIP());
-      Serial.print("DNS: ");
-      Serial.println(WiFi.dnsIP());
-      return;
-    }
+  // The primary network is known to be present in the usual location.
+  // Give it a second chance *before* attempting any secondary SSID.
+  if(networkSettings.ssid[0][0]){
+    if(tryStationNetwork(0,1))return;
+    clearWiFiAttempt();
+    WiFi.setHostname("opendatalogger");
+    if(tryStationNetwork(0,2))return;
+    clearWiFiAttempt();
   }
+  if(networkSettings.ssid[1][0]){
+    WiFi.setHostname("opendatalogger");
+    if(tryStationNetwork(1,1))return;
+    clearWiFiAttempt();
+  }
+  Serial.println(F("Nenhuma rede STA ligada; a activar AP temporario."));
+  startFallbackAccessPoint();
+}
 
-  // Nenhuma rede disponivel: activar AP
-  Serial.println("Nenhuma rede encontrada.");
-  Serial.println("A iniciar Access Point...");
+// The AP fallback was previously permanent. Try the primary SSID every
+// two minutes when AP is idle, but preserve AP service on failure.
+// This is *not* automatic STA link recovery (that stays opt-out).
+void syncClock();
+void wifiApRecoveryService(){
+#if ODL_AP_STA_RECOVERY
+  if(!usingAccessPoint || !networkSettings.ssid[0][0])return;
+  const uint32_t now=millis();
+  if((uint32_t)(now-wifiApEnteredMs)<ODL_AP_RETRY_INTERVAL_MS)return;
+  if(wifiApLastAttemptMs && (uint32_t)(now-wifiApLastAttemptMs)<ODL_AP_RETRY_INTERVAL_MS)return;
+  if(sdDownloadActive)return;
+  // Don't evict an AP client that is actively using the logger.
+  if(lastHttpActivityMs && (uint32_t)(now-lastHttpActivityMs)<30000UL)return;
+  wifiApLastAttemptMs=now;
+  ++wifiApRetryAttempts;
+  Serial.println(F("AP: a tentar regressar a rede principal..."));
+  server.end();
+  clearWiFiAttempt();
+  WiFi.setHostname("opendatalogger");
+  if(tryStationNetwork(0,1)){
+    ++wifiApRecoveries;
+    server.begin();
+    syncClock(); // May start async UDP NTP, no long wait here.
+    Serial.println(F("AP: rede principal recuperada; HTTP STA activo"));
+    return;
+  }
+  clearWiFiAttempt();
+  startFallbackAccessPoint();
+  server.begin();
+  Serial.println(F("AP: rede principal ainda indisponivel"));
+#endif
+}
 
-  WiFi.end();
-  delay(500);
-
-  int status = WiFi.beginAP(networkSettings.apName, networkSettings.apPassword);
-
-  if (status == WL_AP_LISTENING) {
-    usingAccessPoint = true;
-    delay(1500);
-
-    Serial.println("Access Point activo!");
-    Serial.print("SSID: ");
-    Serial.println(networkSettings.apName);
-    Serial.print("Abrir: http://");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("ERRO ao criar Access Point!");
+// Only supervises STA mode. In AP mode there are no STA retries.
+// A lost association or an unresolved DHCP address must persist for 15 s
+// before a recovery attempt. At most one WiFi.begin() every 30 s.
+// Never retry while an SD download socket is active.
+void wifiRecoveryService(){
+  if(usingAccessPoint)return;
+  static uint32_t lastCheckMs=0;
+  const uint32_t now=millis();
+  if((uint32_t)(now-lastCheckMs)<5000UL)return;
+  lastCheckMs=now;
+  // Receiving Web requests proves STA is usable. Avoid modem probes and
+  // needless WiFi.begin() while the browser is actively communicating.
+  if(lastHttpActivityMs && (uint32_t)(now-lastHttpActivityMs)<20000UL){
+    wifiLinkHealthy=true;
+    wifiLinkPreviouslyHealthy=true;
+    wifiUnhealthySinceMs=0;
+    wifiLastGoodMs=now;
+    return;
+  }
+  const bool good=WiFi.status()==WL_CONNECTED &&
+                  !(WiFi.localIP()==IPAddress(0,0,0,0));
+  if(good){
+    if(!wifiLinkHealthy){
+      if(wifiRecoveryAttempts && wifiLinkPreviouslyHealthy){
+        ++wifiRecoveries;
+        Serial.println(F("Wi-Fi: STA recovered"));
+      }
+      // WiFiS3 may have dropped the listener when STA disconnected.
+      server.begin();
+      healthEvent(EV_WIFI_OK,(int32_t)wifiRecoveryAttempts);
+      wifiLinkPreviouslyHealthy=true;
+    }
+    wifiLinkHealthy=true;
+    wifiUnhealthySinceMs=0;
+    wifiLastGoodMs=now;
+    return;
+  }
+  if(wifiLinkHealthy || wifiUnhealthySinceMs==0){
+    wifiUnhealthySinceMs=now;
+    wifiLinkHealthy=false;
+  }
+  if((uint32_t)(now-wifiUnhealthySinceMs)<15000UL)return;
+  if((uint32_t)(now-wifiLastRecoveryAttemptMs)<30000UL)return;
+  if(sdDownloadActive)return;
+  for(uint8_t n=0;n<2;++n){
+    const uint8_t idx=(wifiNextNetwork+n)%2;
+    if(!strlen(networkSettings.ssid[idx]))continue;
+    wifiNextNetwork=(idx+1)%2;
+    wifiLastRecoveryAttemptMs=now;
+    ++wifiRecoveryAttempts;
+    healthEvent(EV_WIFI_RETRY,(int32_t)wifiRecoveryAttempts);
+    // WiFiServer.begin() is a no-op while its old socket handle exists.
+    // Close that listener before reconnecting, then reopen on valid DHCP.
+    server.end();
+    Serial.print(F("Wi-Fi: STA reconnect attempt to "));
+    Serial.println(networkSettings.ssid[idx]);
+    // One-shot retry, no busy-wait or repeated 8-second polling loop.
+    // WiFi.begin() can still block internally: watch acquisition diagnostics.
+    WiFi.begin(networkSettings.ssid[idx],networkSettings.password[idx]);
+    break;
   }
 }
 
-void syncClock() {
-  unsigned long epoch = WiFi.getTime();
+// NTP on the ESP32-S3 may not yet be ready when STA/DHCP becomes valid.
+// WiFi.getTime() reads the module clock (synchronously); retry the query
+// sparingly from loop(), not by sleeping in setup or touching GPT/IRQ.
+// If Safari has supplied a provisional timestamp, continue bounded NTP
+// attempts; NTP success is journalled with a # CLOCK marker in the CSV.
+constexpr uint8_t ODL_NTP_MAX_QUERIES=5; // includes the first boot query
+uint8_t ntpQueries=0;
+bool ntpRetryDone=false;
+uint32_t ntpNextQueryMs=0;
+uint32_t ntpLastQueryDurationMs=0;
+uint32_t ntpMaxQueryDurationMs=0;
 
-  if (epoch > 1700000000UL) {
-    epochAnchor = epoch;
-    millisAnchor = millis();
-    clockSource = 1;
-    Serial.println("Hora sincronizada via rede");
-  } else {
-    Serial.println(
-      "NTP indisponivel; navegador pode definir hora");
+#ifdef ODL_NTP_SERVER
+// A server name in arduino_secrets.h selects a direct SNTP/UDP exchange.
+// This is an optional alternative to the coprocessor's WiFi.getTime();
+// it does NOT change the ESP32-S3 modem's internal time-server settings.
+WiFiUDP ntpConfiguredUdp;
+bool ntpUdpSocketOpen=false;
+bool ntpUdpPending=false;
+uint32_t ntpUdpRequestAtMs=0;
+uint32_t ntpUdpNextPollMs=0;
+uint32_t ntpUdpLastRoundtripMs=0;
+uint8_t ntpUdpOriginToken[8]={0};
+uint8_t ntpUdpReplies=0;
+uint8_t ntpUdpTimeouts=0;
+uint8_t ntpUdpErrors=0;
+constexpr uint16_t ODL_NTP_LOCAL_PORT=23920;
+constexpr uint32_t ODL_NTP_UDP_WAIT_MS=2500UL;
+constexpr uint32_t ODL_NTP_UDP_POLL_MS=250UL;
+
+void ntpUdpClose(){
+  if(ntpUdpSocketOpen)ntpConfiguredUdp.stop();
+  ntpUdpSocketOpen=false;
+  ntpUdpPending=false;
+}
+
+bool ntpUdpSendRequest(){
+  if(!ntpUdpSocketOpen){
+    if(!ntpConfiguredUdp.begin(ODL_NTP_LOCAL_PORT)){++ntpUdpErrors;return false;}
+    ntpUdpSocketOpen=true;
+  }
+  uint8_t packet[48]={0};
+  packet[0]=0x23; // LI=0, NTP version 4, client mode 3
+  packet[2]=6;
+  packet[3]=0xEC;
+  const uint32_t nonce=(millis()<<8)^(0x53D79000UL|(uint32_t)ntpQueries);
+  packet[40]=(uint8_t)(nonce>>24);
+  packet[41]=(uint8_t)(nonce>>16);
+  packet[42]=(uint8_t)(nonce>>8);
+  packet[43]=(uint8_t)nonce;
+  for(uint8_t j=0;j<4;++j)packet[44+j]=(uint8_t)~packet[40+j];
+  for(uint8_t j=0;j<8;++j)ntpUdpOriginToken[j]=packet[40+j];
+  IPAddress serverIp;
+  const bool addressParsed=serverIp.fromString(ODL_NTP_SERVER);
+  const bool started=addressParsed
+    ? (ntpConfiguredUdp.beginPacket(serverIp,123)!=0)
+    : (ntpConfiguredUdp.beginPacket(ODL_NTP_SERVER,123)!=0);
+  const bool sent=started &&
+    ntpConfiguredUdp.write(packet,sizeof(packet))==sizeof(packet) &&
+    ntpConfiguredUdp.endPacket()!=0;
+  if(!sent){
+    ++ntpUdpErrors;
+    ntpUdpClose();
+    return false;
+  }
+  ntpUdpRequestAtMs=millis();
+  ntpUdpNextPollMs=ntpUdpRequestAtMs+ODL_NTP_UDP_POLL_MS;
+  ntpUdpPending=true;
+  return true;
+}
+
+// Called no more than once every 250ms while waiting for one answer.
+// Does not busy-wait or sleep; the RA4M1 acquisition timer remains active.
+void ntpUdpPollReply(){
+  if(!ntpUdpPending)return;
+  const uint32_t now=millis();
+  if((int32_t)(now-ntpUdpNextPollMs)>=0){
+    ntpUdpNextPollMs=now+ODL_NTP_UDP_POLL_MS;
+    const int size=ntpConfiguredUdp.parsePacket();
+    if(size>=48){
+      uint8_t response[48]={0};
+      const int readCount=ntpConfiguredUdp.read(response,sizeof(response));
+      bool valid=readCount==48 && ntpConfiguredUdp.remotePort()==123 &&
+        (response[0]&7)==4 && (response[0]>>6)!=3 &&
+        response[1]>0 && response[1]<16;
+      for(uint8_t j=0;valid&&j<8;++j)
+        if(response[24+j]!=ntpUdpOriginToken[j])valid=false;
+      const uint32_t ntpSeconds=((uint32_t)response[40]<<24)|
+        ((uint32_t)response[41]<<16)|((uint32_t)response[42]<<8)|response[43];
+      if(valid && ntpSeconds>2208988800UL &&
+         (ntpSeconds-2208988800UL)>1700000000UL){
+        ntpUdpLastRoundtripMs=millis()-ntpUdpRequestAtMs;
+        ++ntpUdpReplies;
+        ntpUdpClose();
+        setClockAnchor(ntpSeconds-2208988800UL,1);
+        ntpRetryDone=true;
+        Serial.print(F("NTP UDP: hora sincronizada na tentativa "));
+        Serial.println(ntpQueries);
+        return;
+      }
+      ++ntpUdpErrors;
+    }
+  }
+  if((uint32_t)(millis()-ntpUdpRequestAtMs)>=ODL_NTP_UDP_WAIT_MS){
+    ++ntpUdpTimeouts;
+    ntpUdpClose();
+    if(ntpLastQueryDurationMs>1500UL){
+      // A slow DNS/send must not be repeated during acquisition.
+      ntpRetryDone=true;
+      Serial.println(F("NTP UDP: envio lento; sem novas tentativas"));
+    }
+  }
+}
+#endif
+
+bool ntpQueryOnce(){
+  ++ntpQueries;
+  const uint32_t began=millis();
+#ifdef ODL_NTP_SERVER
+  // Start one UDP transaction. Its response is received later by
+  // ntpUdpPollReply(), without waiting inside this call.
+  const bool sent=ntpUdpSendRequest();
+  ntpLastQueryDurationMs=(uint32_t)(millis()-began);
+  if(ntpLastQueryDurationMs>ntpMaxQueryDurationMs)
+    ntpMaxQueryDurationMs=ntpLastQueryDurationMs;
+  if(!sent)Serial.println(F("NTP UDP: pedido nao enviado; sera tentado novamente"));
+  // There is never a clock answer during the initial UDP send.
+  return false;
+#else
+  const unsigned long epoch=WiFi.getTime();
+  ntpLastQueryDurationMs=(uint32_t)(millis()-began);
+  if(ntpLastQueryDurationMs>ntpMaxQueryDurationMs)
+    ntpMaxQueryDurationMs=ntpLastQueryDurationMs;
+  if(epoch<=1700000000UL)return false;
+  setClockAnchor((uint32_t)epoch,1);
+  ntpRetryDone=true;
+  return true;
+#endif
+}
+
+bool ntpCallTooSlowForRetry(){
+#ifdef ODL_NTP_SERVER
+  // Even if DNS/send was slow, first collect the reply already in flight.
+  if(ntpUdpPending)return false;
+#endif
+  return ntpLastQueryDurationMs>1500UL;
+}
+
+void syncClock(){
+  if(ntpQueryOnce()){
+    Serial.println(F("Hora sincronizada via rede"));
+  }else if(ntpCallTooSlowForRetry()){
+    // Never repeat unexpectedly slow modem calls during acquisition.
+    ntpRetryDone=true;
+    Serial.println(F("NTP lento no arranque; novas consultas omitidas para proteger aquisicao"));
+  }else{
+    ntpNextQueryMs=millis()+5000UL;
+    Serial.println(F("NTP ainda sem hora; nova consulta em segundo plano"));
+  }
+}
+
+void ntpRetryService(){
+  if(usingAccessPoint||ntpRetryDone||ntpQueries==0)return;
+  // Browser time (clockSource=2) remains a fallback, not an NTP success.
+  // Only a verified network time (clockSource=1) ends further attempts.
+  if(clockSource==1){
+#ifdef ODL_NTP_SERVER
+    ntpUdpClose();
+#endif
+    ntpRetryDone=true;return;
+  }
+#ifdef ODL_NTP_SERVER
+  if(ntpUdpPending){ntpUdpPollReply();return;}
+#endif
+  const uint32_t now=millis();
+  if((int32_t)(now-ntpNextQueryMs)<0)return;
+  if(sdDownloadActive)return; // Never compete with a large CSV transfer.
+  if(WiFi.status()!=WL_CONNECTED || WiFi.localIP()==IPAddress(0,0,0,0)){
+    ntpNextQueryMs=now+10000UL; // no retry budget spent without STA/IP
+    return;
+  }
+  if(ntpQueryOnce()){
+    Serial.print(F("NTP: hora sincronizada na tentativa "));
+    Serial.println(ntpQueries);
+  }else if(ntpCallTooSlowForRetry()){
+    ntpRetryDone=true;
+    Serial.println(F("NTP: consulta lenta; retentativas suspensas para proteger aquisicao"));
+  }else if(ntpQueries>=ODL_NTP_MAX_QUERIES){
+    ntpRetryDone=true;
+    Serial.println(F("NTP sem hora apos tentativas limitadas; Safari pode definir hora"));
+  }else{
+    // 10 s between further checks; never busy-wait in the main loop.
+    ntpNextQueryMs=millis()+10000UL;
   }
 }
 
 // ---------- ARDUINO ----------
 void setup() {
+  // Deassert the SD chip-select as early as possible after an MCU-only reset.
+  // This cannot power-cycle a hung card, but avoids leaving SPI CS floating.
+#if ODL_ENABLE_SD
+  digitalWrite(ODL_SD_CS_PIN,HIGH);
+  pinMode(ODL_SD_CS_PIN,OUTPUT);
+#endif
   Serial.begin(115200);
   delay(1200);
 
   loadSettings();
   loadAdvancedSettings();
+  loadDigitalProcessing();
+  configureDigitalInputs(); // antes de attachInterrupt no setup
   rebuildHistory();
 
   analogReadResolution(12);
@@ -1825,10 +2735,13 @@ void setup() {
   // Captura digital independente da taxa de registo (D2 e D3).
   digitalPrevious[0] = (digitalRead(2) == LOW) ? 1 : 0;
   digitalPrevious[1] = (digitalRead(3) == LOW) ? 1 : 0;
+  resetDigitalProcessingRuntime();
   attachInterrupt(digitalPinToInterrupt(2), digitalIsrD2, CHANGE);
   attachInterrupt(digitalPinToInterrupt(3), digitalIsrD3, CHANGE);
 
-  Serial.println("OpenDataLogger 1.0.1");
+  Serial.print(F("OpenDataLogger "));
+  Serial.print(ODL_FIRMWARE_VERSION);
+  Serial.println(F(" TEST"));
 
   // ADC e GPT arrancam ANTES da ligacao Wi-Fi (pode demorar segundos).
   acquire();
@@ -1837,15 +2750,24 @@ void setup() {
     if(activeIds[n]<6&&!simulation)(void)analogRead(channelPins[activeIds[n]]);
   }
   setupTimedAcquisition();
+  bootGptMs=millis();
   connectWiFi();
+  bootWifiMs=millis();
+#if !ODL_WIFI_AUTO_RECOVERY
+  if(!usingAccessPoint)
+    Serial.println(F("Wi-Fi: recuperacao STA automatica desligada (ensaio de estabilidade)"));
+#endif
 
   if (!usingAccessPoint &&
       WiFi.status() == WL_CONNECTED) {
     syncClock();
   }
+  bootClockMs=millis();
+  bootClockNtpOk=(clockSource==1)?1:0;
 
   server.begin();
   sdSetup();  // O cartao e detectado em todos os arranques.
+  bootSdInitMs=millis();
 #if ODL_ENABLE_SD && ODL_SD_AUTOSTART
   if (sdReady) {
     if (sdStart()) Serial.println(F("SD: sessao iniciada automaticamente"));
@@ -1853,11 +2775,22 @@ void setup() {
   }
 #endif
 
-  Serial.print("Abrir http://");
-  Serial.println(WiFi.localIP());
+  bootSdRecordingMs=sdLogging?millis():0;
+  bootHttpReadyMs=millis(); // Servidor pronto a atender após a preparação SD.
+  noInterrupts(); bootQueueDrops=captureOverflows; interrupts();
+  healthEvent(EV_BOOT,(int32_t)(sdReady?1:0));
+  if(sdLogging)healthEvent(EV_SD_ON,0);
+
+  if(!usingAccessPoint && WiFi.localIP()==IPAddress(0,0,0,0)){
+    Serial.println(F("HTTP: IP ainda indisponivel; verificar DHCP antes de aceder"));
+  }else{
+    Serial.print("Abrir http://");
+    Serial.println(WiFi.localIP());
+  }
 }
 
 void loop() {
+  serviceExtendedTime();
   const uint32_t now=millis();
   if(previousLoopMs){
     lastLoopGapMs=(uint32_t)(now-previousLoopMs);
@@ -1866,6 +2799,7 @@ void loop() {
   previousLoopMs=now;
 
   serviceSimulatedEdges(now);
+  digitalStateService(now);
   processDigitalAlarmEvents();
   servicePendingTrigger();
   if (acquisitionTimerReady) {
@@ -1880,8 +2814,34 @@ void loop() {
     lastSampleMs+=slots*sampleMs;
     acquire();
   }
+  // Rate changes are deferred to loop, never run in a timer or GPIO ISR.
+  adaptiveService();
   serviceMatrix(millis());
   sdService();
-  // As respostas HTTP podem demorar; a ISR continua a encher o FIFO.
+  if(sdResumePending){
+    sdResumePending=false;
+    if(sdReady&&!sdStart())Serial.println(F("SD: failed to resume recording"));
+  }
+  sdRotateIfNeeded();
+  static uint32_t lastReportedDrops=0;
+  if(captureOverflows!=lastReportedDrops){
+    lastReportedDrops=captureOverflows;
+    healthEvent(EV_FIFO_LOSS,(int32_t)lastReportedDrops);
+  }
+  // Retry only absent cards; never reinitialize a card already in use.
+  sdRecoveryService();
+  // Só reage a um comando explícito, e nunca toca no SPI com SD ativo.
+  sdSerialDiagnosticService();
+  // One short CSV transfer slice per pass, interleaved with acquisition and HTTP.
+  sdDownloadService();
+  // Sparse, bounded retry of the coprocessor NTP clock outside all ISRs.
+  ntpRetryService();
+  // Only AP fallback recovery; STA link recovery remains disabled.
+  wifiApRecoveryService();
+  // Diagnostic build: opt out of every application-driven STA retry.
+  // Passive WiFiS3 modem behavior is outside the sketch's control.
+#if ODL_WIFI_AUTO_RECOVERY
+  wifiRecoveryService();
+#endif
   handleWeb();
 }

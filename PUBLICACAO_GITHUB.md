@@ -1,25 +1,16 @@
-# Publicação inicial no GitHub
+# Publicação do OpenDataLogger 1.2.0 no GitHub
 
-Repositório sugerido: **oitaven/OpenDataLogger** (novo repositório público, vazio, sem README automático, licença ou .gitignore automático).
+O repositório público já existe: <https://github.com/oitaven/OpenDataLogger>.
 
-### Pela interface Web GitHub (mais simples)
-1. Criar o repositório vazio em https://github.com/new — nome `OpenDataLogger`, visibilidade `Public`.
-2. Abrir o repositório, escolher **uploading an existing file** / **Add file → Upload files**.
-3. Descompactar este ZIP e arrastar para o GitHub o **conteúdo da pasta** `OpenDataLogger` (atenção: a interface Web pode não incluir ficheiros ocultos como `.github` ou `.gitignore` em alguns browsers).
-4. Confirmar que NÃO está presente `arduino_secrets.h` (apenas `arduino_secrets.h.example`).
-5. Confirmar commit e verificar a execução de `Actions → Compilar para Arduino UNO R4 WiFi`.
+## Procedimento de publicação da versão 1.2.0
 
-### Pelo Terminal no Mac (recomendado para os ficheiros ocultos)
-```bash
-cd /caminho/para/OpenDataLogger
-git init -b main
-git add .
-git status
-git commit -m "Initial public source: OpenDataLogger v1.0.2 (experimental)"
-git remote add origin https://github.com/oitaven/OpenDataLogger.git
-git push -u origin main
-```
+1. Descomprimir `OpenDataLogger_1.2.0_FINAL.zip` e entrar na pasta `OpenDataLogger`.
+2. Confirmar que **não existe** `arduino_secrets.h`, nem ficheiros com passwords reais; conservar apenas `arduino_secrets.h.example`.
+3. No clone Git local do repositório, copiar o conteúdo actualizado da pasta para o repositório, preservando a pasta `.git/`.
+4. Executar `git status`, rever alterações, `git add -A`, `git commit -m "Release OpenDataLogger 1.2.0"` e `git push origin main`.
+5. Aguardar o workflow GitHub Actions (compilação UNO R4 WiFi / Renesas).
+6. Se a compilação tiver êxito, criar a etiqueta `v1.2.0` e publicar a Release no GitHub.
 
-É necessário criar primeiro o repositório `oitaven/OpenDataLogger` e autenticar o `git` no Mac. Não executar `git add` na pasta Arduino habitual com `arduino_secrets.h`, salvo confirmação do `.gitignore`.
+A identificação do sketch é `1.2.0`. A última alteração face à rc3 é de interface Web (aviso com botão de fecho e fecho automático após 10 s); GPT, interrupções, SD, NTP, Wi-Fi e buffers são idênticos à candidata RC3 testada em hardware.
 
-A licença incluída é **MIT**; rever se representa a intenção dos titulares de direitos antes de publicar. Revisitar o estado de validação no README após a primeira compilação real no GitHub Actions.
+Nunca publicar `arduino_secrets.h`. A ligação Web usa HTTP, recomendado apenas para LAN de confiança.

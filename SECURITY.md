@@ -11,3 +11,6 @@ O OpenDataLogger **é um protótipo experimental**, não um instrumento de segur
 - Qualquer regra/alarme é informativo: **não o usar como mecanismo exclusivo de protecção**.
 
 Para reportar falhas de segurança, evitar publicar passwords, IPs privados, capturas com dados sensíveis ou chaves em issues públicos. Preferir um reporte privado ao responsável do repositório.
+
+
+**Electrical safety:** Users must design and validate input conditioning and isolation. Analogue A0–A5 and digital D2/D3 are 0–5 V DC inputs relative to GND; output GPIO current limit is 8 mA per pin. Never connect 230 V AC directly. See [HARDWARE_SAFETY_PT.md](HARDWARE_SAFETY_PT.md).

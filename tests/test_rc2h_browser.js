@@ -1,0 +1,14 @@
+const assert=require('assert');
+const fs=require('fs');const vm=require('vm');
+const html=fs.readFileSync(__dirname+'/../WebPage.html','utf8');
+const start=html.indexOf('function decodeBinary(buffer)');
+const end=html.indexOf('async function fetchFastPacket(',start);
+assert(start>=0&&end>start);
+const ctx=vm.createContext({DataView,Uint8Array,String,Array,Error});
+vm.runInContext(html.slice(start,end),ctx);
+const a=new Uint8Array(64);a.set([79,68,76,66]);a[4]=2;a[34]=4;
+const decoded=ctx.decodeBinary(a.buffer);
+assert.equal(decoded.recordBytes,4);
+assert(html.includes('Flancos integrais no histórico Web:'));
+assert(html.includes('rawChannels===1?200:650'));
+console.log('PASS RC2h browser binary stride and Sessions poll strategy');
